@@ -1873,7 +1873,9 @@ function openSettingsModal() {
         استيراد نسخة احتياطية
         <input type="file" accept=".json" hidden onchange="importBackup(event)" />
       </label>
-      <button class="btn btn-danger btn-block" onclick="resetDemoData()">إعادة ضبط البيانات التجريبية</button>
+      <button class="btn btn-amber btn-block" onclick="forceRefreshApp()">تحديث التطبيق (جلب آخر نسخة)</button>
+      <button class="btn btn-danger btn-block" onclick="clearAllData()">تصفير البرنامج بالكامل (حذف كل البيانات)</button>
+      <button class="btn btn-secondary btn-block" onclick="resetDemoData()">استرجاع البيانات التجريبية</button>
     </div>
   `
   );
@@ -1919,12 +1921,43 @@ function importBackup(e) {
   reader.readAsText(file);
 }
 
+function clearAllData() {
+  if (!confirm('تحذير: سيتم مسح جميع الطلاب والصفوف والأساتذة والأقساط والحضور والدرجات ليصبح البرنامج فارغاً تماماً. هل أنت متأكد؟')) return;
+  state = {
+    settings: { ...state.settings },
+    teachers: [],
+    classes: [],
+    students: [],
+    payments: [],
+    expenses: [],
+    teacherPayouts: [],
+    attendance: {},
+    exams: [],
+    staffLogs: []
+  };
+  selectedAttClassId = '';
+  saveState();
+  closeModal();
+  showToast('تم تصفير البرنامج بالكامل، يمكنك الآن إضافة بياناتك', 'success');
+  renderCurrentView();
+}
+
+function forceRefreshApp() {
+  if ('caches' in window) {
+    caches.keys().then((keys) => Promise.all(keys.map((k) => caches.delete(k)))).finally(() => {
+      window.location.reload();
+    });
+  } else {
+    window.location.reload();
+  }
+}
+
 function resetDemoData() {
   if (!confirm('هل تريد استرجاع البيانات التجريبية الافتراضية؟')) return;
   state = getDefaultState();
   saveState();
   closeModal();
-  showToast('تمت إعادة ضبط البيانات', 'success');
+  showToast('تمت إعادة ضبط البيانات التجريبية', 'success');
   renderCurrentView();
 }
 
@@ -1970,7 +2003,12 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   if ('serviceWorker' in navigator) {
-    navigator.serviceWorker.register('./sw.js').catch(() => {});
+    navigator.serviceWorker.register('./sw.js').then((reg) => {
+      reg.update().catch(() => {});
+    }).catch(() => {});
+    navigator.serviceWorker.addEventListener('controllerchange', () => {
+      window.location.reload();
+    });
   }
 
   initPinLock();
