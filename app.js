@@ -1213,12 +1213,15 @@ function deleteExam(examId) {
 function renderStaffView() {
   const el = document.getElementById('view-staff');
   el.innerHTML = `
-    <div class="card" style="display:flex; align-items:center; justify-content:space-between; gap:10px; background:var(--primary-soft); border-color:transparent;">
-      <div>
-        <div class="item-title" style="color:var(--primary-text)">تسجيل دخول / خروج بالباركود</div>
-        <div class="item-meta" style="color:var(--primary-text)">امسح بطاقة الأستاذ لتسجيل الدوام فوراً</div>
+    <div class="card" style="background:var(--primary-soft); border-color:transparent;">
+      <div style="margin-bottom:10px;">
+        <div class="item-title" style="color:var(--primary-text)">تسجيل دخول / خروج المدرس بالباركود</div>
+        <div class="item-meta" style="color:var(--primary-text)">يمسح المدرس باركود المعهد بهاتفه عند الدخول والخروج</div>
       </div>
-      <button class="btn btn-primary" onclick="openQrScannerModal()">مسح الباركود</button>
+      <div style="display:flex; flex-wrap:wrap; gap:8px;">
+        <button class="btn btn-primary" style="flex:1;" onclick="openQrScannerModal()">مسح الباركود (المدرس)</button>
+        <button class="btn btn-secondary" style="flex:1;" onclick="openInstituteQrCard()">باركود المعهد للطباعة</button>
+      </div>
     </div>
 
     <div class="segmented">
@@ -1524,6 +1527,26 @@ function createQrSvgHtml(text) {
   return `<div style="padding:16px; border:2px solid #0f172a; font-family:monospace; font-size:1.1rem; font-weight:800; letter-spacing:2px;">${escapeHTML(text)}</div>`;
 }
 
+const INSTITUTE_QR_CODE = 'INSTITUTE-CHECKIN';
+const SELF_TEACHER_KEY = 'institute_self_teacher_id';
+
+function openInstituteQrCard() {
+  const qrHtml = createQrSvgHtml(INSTITUTE_QR_CODE);
+  openModal(
+    'باركود المعهد (لمسح المدرس)',
+    `
+    <div id="printable-qr-card" class="qr-card-preview">
+      <div style="font-size:0.85rem; color:var(--text-muted);">${escapeHTML(state.settings.instituteName)}</div>
+      <h3 style="margin:6px 0 4px; font-size:1.15rem; color:var(--primary);">باركود تسجيل حضور وانصراف الكادر</h3>
+      <div class="item-meta">على المدرس فتح التطبيق بهاتفه ومسح هذا الباركود عند الدخول والخروج</div>
+      <div class="qr-box">${qrHtml}</div>
+      <div style="font-family:monospace; font-weight:800; font-size:0.95rem;">${INSTITUTE_QR_CODE}</div>
+    </div>
+    <button class="btn btn-primary btn-block no-print" onclick="window.print()">طباعة ملصق الباركود</button>
+  `
+  );
+}
+
 function openTeacherQrCard(teacherId) {
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
@@ -1544,14 +1567,30 @@ function openTeacherQrCard(teacherId) {
   );
 }
 
-function processTeacherBarcode(code) {
+function processTeacherBarcode(code, selectedTeacherBarcode = null) {
   const cleanCode = String(code || '').trim();
-  const teacher = state.teachers.find((t) => t.barcode.toLowerCase() === cleanCode.toLowerCase());
+  let teacher = null;
+
+  if (cleanCode.toUpperCase() === INSTITUTE_QR_CODE) {
+    const selCode =
+      selectedTeacherBarcode ||
+      document.getElementById('self-teacher-select')?.value ||
+      localStorage.getItem(SELF_TEACHER_KEY);
+    teacher = state.teachers.find((t) => t.barcode.toLowerCase() === String(selCode || '').toLowerCase());
+    if (!teacher) {
+      showToast('يرجى اختيار اسم المدرس أولاً قبل مسح باركود المعهد', 'error');
+      return false;
+    }
+  } else {
+    teacher = state.teachers.find((t) => t.barcode.toLowerCase() === cleanCode.toLowerCase());
+  }
+
   if (!teacher) {
-    showToast(`لم يتم العثور على أستاذ بالكود: ${cleanCode}`, 'error');
+    showToast(`الباركود غير معروف: ${cleanCode}`, 'error');
     return false;
   }
 
+  localStorage.setItem(SELF_TEACHER_KEY, teacher.barcode);
   const today = todayISO();
   const nowTime = new Date().toTimeString().slice(0, 5);
   const openLog = state.staffLogs.find((l) => l.teacherId === teacher.id && l.date === today && !l.checkOut);
@@ -1585,25 +1624,29 @@ function stopQrScanner() {
 }
 
 function openQrScannerModal() {
+  const savedBarcode = localStorage.getItem(SELF_TEACHER_KEY) || state.teachers[0]?.barcode || '';
   const teacherOpts = state.teachers
-    .map((t) => `<option value="${escapeHTML(t.barcode)}">${escapeHTML(t.name)} (${escapeHTML(t.barcode)})</option>`)
+    .map((t) => `<option value="${escapeHTML(t.barcode)}" ${t.barcode === savedBarcode ? 'selected' : ''}>${escapeHTML(t.name)} (${escapeHTML(t.subject)})</option>`)
     .join('');
 
   openModal(
-    'مسح باركود الكادر (دخول / خروج)',
+    'مسح باركود المعهد (دخول / خروج المدرس)',
     `
+    <div class="form-group">
+      <label class="form-label">اختر اسم المدرس (يُحفظ تلقائياً على جهازك):</label>
+      <select id="self-teacher-select" class="select" onchange="localStorage.setItem('${SELF_TEACHER_KEY}', this.value)">
+        ${teacherOpts}
+      </select>
+    </div>
     <div id="qr-reader"></div>
     <div id="qr-camera-status" class="item-meta" style="text-align:center; margin-bottom:10px;">جاري تشغيل الكاميرا...</div>
     <div class="card" style="background:var(--surface-muted);">
-      <label class="form-label">أو أدخل الكود / اختر الأستاذ يدوياً:</label>
+      <label class="form-label">أو إدخال يدوي / تسجيل مباشر:</label>
       <div class="toolbar" style="margin-bottom:8px;">
-        <input id="manual-barcode-input" class="input" placeholder="مثال: TCH-1001" />
+        <input id="manual-barcode-input" class="input" placeholder="كود المعهد: ${INSTITUTE_QR_CODE} أو كود الأستاذ" />
         <button class="btn btn-primary" onclick="if(processTeacherBarcode(document.getElementById('manual-barcode-input').value)) closeModal()">تأكيد</button>
       </div>
-      <div class="toolbar" style="margin-bottom:0;">
-        <select id="quick-teacher-barcode" class="select">${teacherOpts}</select>
-        <button class="btn btn-amber" onclick="if(processTeacherBarcode(document.getElementById('quick-teacher-barcode').value)) closeModal()">تسجيل سريع</button>
-      </div>
+      <button class="btn btn-amber btn-block" onclick="if(processTeacherBarcode('${INSTITUTE_QR_CODE}', document.getElementById('self-teacher-select').value)) closeModal()">تسجيل دخول / خروج للمدرس المختار</button>
     </div>
   `
   );
@@ -1624,19 +1667,19 @@ function openQrScannerModal() {
         )
         .then(() => {
           const st = document.getElementById('qr-camera-status');
-          if (st) st.textContent = 'وجّه الكاميرا نحو باركود الأستاذ';
+          if (st) st.textContent = 'وجّه الكاميرا نحو باركود المعهد المثبت عند الباب';
         })
         .catch(() => {
           const st = document.getElementById('qr-camera-status');
-          if (st) st.textContent = 'تعذر الوصول للكاميرا — يمكنك استخدام الإدخال اليدوي أدناه';
+          if (st) st.textContent = 'تعذر الوصول للكاميرا — يمكنك استخدام التسجيل اليدوي أدناه';
         });
     } catch {
       const st = document.getElementById('qr-camera-status');
-      if (st) st.textContent = 'الماسح بالكاميرا غير متاح — استخدم الإدخال اليدوي أدناه';
+      if (st) st.textContent = 'الماسح بالكاميرا غير متاح — استخدم التسجيل اليدوي أدناه';
     }
   } else {
     const st = document.getElementById('qr-camera-status');
-    if (st) st.textContent = 'أدخل الكود أو اختر الأستاذ يدوياً أدناه';
+    if (st) st.textContent = 'استخدم التسجيل اليدوي أدناه';
   }
 }
 
