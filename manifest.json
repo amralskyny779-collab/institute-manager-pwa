@@ -1,0 +1,20 @@
+{
+  "name": "معهدي - إدارة معهد التدريس الخصوصي",
+  "short_name": "إدارة المعهد",
+  "description": "تطبيق متكامل لإدارة معاهد التدريس الخصوصي: الطلاب، الصفوف، الأقساط، الحضور، الدرجات، وباركود ورواتب الكادر",
+  "start_url": "./index.html",
+  "display": "standalone",
+  "background_color": "#f8fafc",
+  "theme_color": "#0f766e",
+  "orientation": "portrait-primary",
+  "dir": "rtl",
+  "lang": "ar",
+  "icons": [
+    {
+      "src": "./icon.svg",
+      "sizes": "any",
+      "type": "image/svg+xml",
+      "purpose": "any maskable"
+    }
+  ]
+}
