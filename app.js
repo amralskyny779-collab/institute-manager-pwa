@@ -28,11 +28,12 @@ function formatWhatsAppPhone(phone) {
 function openWhatsApp(phone, message) {
   const formatted = formatWhatsAppPhone(phone);
   if (!formatted) {
-    showToast('رقم ولي الأمر غير صالح', 'error');
-    return;
+    showToast('رقم الواتساب غير صالح — يرجى إضافته أولاً', 'error');
+    return false;
   }
   const url = `https://wa.me/${formatted}?text=${encodeURIComponent(message)}`;
   window.open(url, '_blank', 'noopener');
+  return true;
 }
 
 function escapeHTML(str) {
@@ -47,15 +48,196 @@ function uid(prefix = 'id') {
   return `${prefix}_${Date.now().toString(36)}_${Math.random().toString(36).slice(2, 6)}`;
 }
 
-function calcDurationText(checkIn, checkOut) {
-  if (!checkIn || !checkOut) return 'مستمر';
-  const [h1, m1] = checkIn.split(':').map(Number);
-  const [h2, m2] = checkOut.split(':').map(Number);
-  const mins = h2 * 60 + m2 - (h1 * 60 + m1);
-  if (mins <= 0) return '-';
+function timeToMinutes(hhmm) {
+  if (!hhmm || !String(hhmm).includes(':')) return null;
+  const [h, m] = String(hhmm).split(':').map(Number);
+  if (Number.isNaN(h) || Number.isNaN(m)) return null;
+  return h * 60 + m;
+}
+
+function formatTime12h(hhmm) {
+  if (!hhmm || !String(hhmm).includes(':')) return '-';
+  const [h, m] = String(hhmm).split(':').map(Number);
+  if (Number.isNaN(h) || Number.isNaN(m)) return hhmm;
+  const period = h >= 12 ? 'م' : 'ص';
+  const h12 = h % 12 || 12;
+  return `${h12}:${String(m).padStart(2, '0')} ${period}`;
+}
+
+function calcWorkedMinutes(checkIn, checkOut) {
+  const m1 = timeToMinutes(checkIn);
+  const m2 = timeToMinutes(checkOut);
+  if (m1 === null || m2 === null || m2 <= m1) return 0;
+  return m2 - m1;
+}
+
+function formatMinutesText(mins) {
+  if (!mins || mins <= 0) return '0 د';
   const h = Math.floor(mins / 60);
   const m = mins % 60;
-  return h > 0 ? `${h} س ${m} د` : `${m} دقيقة`;
+  if (h > 0 && m > 0) return `${h} س ${m} د`;
+  if (h > 0) return `${h} ساعة`;
+  return `${m} دقيقة`;
+}
+
+function calcDurationText(checkIn, checkOut) {
+  if (!checkIn || !checkOut) return 'مستمر';
+  const mins = calcWorkedMinutes(checkIn, checkOut);
+  if (mins <= 0) return '-';
+  return formatMinutesText(mins);
+}
+
+function calcShiftMetrics(checkIn, checkOut) {
+  const sStart = timeToMinutes(state?.settings?.shiftStart || '15:00') ?? 900;
+  const sEnd = timeToMinutes(state?.settings?.shiftEnd || '20:30') ?? 1230;
+  const shiftDuration = Math.max(60, sEnd - sStart);
+  const inMin = timeToMinutes(checkIn);
+  const outMin = timeToMinutes(checkOut);
+  const workedMinutes = inMin !== null && outMin !== null && outMin > inMin ? outMin - inMin : 0;
+  const lateMinutes = inMin !== null ? Math.max(0, inMin - sStart) : 0;
+  const earlyLeaveMinutes = outMin !== null ? Math.max(0, sEnd - outMin) : 0;
+  const overtimeMinutes = outMin !== null ? Math.max(0, outMin - sEnd) : 0;
+  const dailyRatio = Math.min(1.5, workedMinutes / shiftDuration);
+  return { shiftDuration, workedMinutes, lateMinutes, earlyLeaveMinutes, overtimeMinutes, dailyRatio };
+}
+
+function defaultGradCapSvg(size = 24) {
+  return `<svg width="${size}" height="${size}" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2.2" stroke-linecap="round" stroke-linejoin="round"><path d="M22 10v6M2 10l10-5 10 5-10 5z"/><path d="M6 12v5c3 3 9 3 12 0v-5"/></svg>`;
+}
+
+function getInstituteLogoHtml(size = 24) {
+  const logo = state?.settings?.instituteLogo;
+  if (logo) {
+    return `<img src="${logo}" alt="شعار المعهد" />`;
+  }
+  return defaultGradCapSvg(size);
+}
+
+function getAvatarHtml(photo, name, clsName = 'avatar-circle') {
+  if (photo) {
+    return `<img src="${photo}" alt="${escapeHTML(name || '')}" class="${clsName}" />`;
+  }
+  const initial = String(name || 'أ').replace(/^أ\.\s*/, '').trim().charAt(0) || 'أ';
+  return `<div class="${clsName}">${escapeHTML(initial)}</div>`;
+}
+
+function compressImageToDataUrl(file, maxSize = 260, quality = 0.82) {
+  return new Promise((resolve, reject) => {
+    if (!file || !file.type.startsWith('image/')) {
+      reject(new Error('invalid'));
+      return;
+    }
+    const reader = new FileReader();
+    reader.onload = () => {
+      const img = new Image();
+      img.onload = () => {
+        const scale = Math.min(1, maxSize / Math.max(img.width, img.height));
+        const canvas = document.createElement('canvas');
+        canvas.width = Math.max(1, Math.round(img.width * scale));
+        canvas.height = Math.max(1, Math.round(img.height * scale));
+        const ctx = canvas.getContext('2d');
+        ctx.drawImage(img, 0, 0, canvas.width, canvas.height);
+        resolve(canvas.toDataURL('image/jpeg', quality));
+      };
+      img.onerror = reject;
+      img.src = reader.result;
+    };
+    reader.onerror = reject;
+    reader.readAsDataURL(file);
+  });
+}
+
+function buildDeepLinkUrl(paramName, code) {
+  const base = window.location.href.split('?')[0].split('#')[0];
+  if (base.startsWith('http://') || base.startsWith('https://')) {
+    return `${base}?${paramName}=${encodeURIComponent(code)}`;
+  }
+  return code;
+}
+
+function extractBarcodePayload(rawText) {
+  const txt = String(rawText || '').trim();
+  if (!txt) return { type: 'teacher', code: '' };
+  if (txt.includes('?')) {
+    try {
+      const u = new URL(txt);
+      if (u.searchParams.has('student_checkin')) {
+        return { type: 'student', code: u.searchParams.get('student_checkin').trim() };
+      }
+      if (u.searchParams.has('checkin')) {
+        return { type: 'teacher', code: u.searchParams.get('checkin').trim() };
+      }
+    } catch {}
+  }
+  if (txt.toUpperCase().startsWith('STD-')) {
+    return { type: 'student', code: txt };
+  }
+  return { type: 'teacher', code: txt };
+}
+
+function addMonthsISO(isoDate, monthsToAdd) {
+  const base = isoDate ? new Date(`${isoDate}T12:00:00`) : new Date();
+  if (Number.isNaN(base.getTime())) return todayISO();
+  const d = new Date(base);
+  d.setMonth(d.getMonth() + monthsToAdd);
+  return d.toISOString().slice(0, 10);
+}
+
+function daysBetweenISO(fromISO, toISO) {
+  const d1 = new Date(`${fromISO}T00:00:00`).getTime();
+  const d2 = new Date(`${toISO}T00:00:00`).getTime();
+  return Math.round((d2 - d1) / 86400000);
+}
+
+function monthsBetweenISO(startISO, endISO) {
+  const d1 = new Date(`${startISO}T12:00:00`);
+  const d2 = new Date(`${endISO}T12:00:00`);
+  if (Number.isNaN(d1.getTime()) || Number.isNaN(d2.getTime()) || d2 <= d1) return 10;
+  return Math.max(1, (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth()) + (d2.getDate() >= d1.getDate() ? 1 : 0));
+}
+
+function getTeacherDailyStudents(teacherId, dateStr = todayISO()) {
+  const classIds = state.classes.filter((c) => c.teacherId === teacherId).map((c) => c.id);
+  const presentSet = new Set();
+  classIds.forEach((cid) => {
+    const rec = state.attendance?.[`${dateStr}::${cid}`] || {};
+    Object.entries(rec).forEach(([sid, status]) => {
+      if (status === 'present') presentSet.add(sid);
+    });
+  });
+  return presentSet.size;
+}
+
+function getStudentInstallmentInfo(student) {
+  const totalFee = Number(student.totalFee) || 0;
+  const paidAmount = Number(student.paidAmount) || 0;
+  const remaining = Math.max(0, totalFee - paidAmount);
+  const months = Math.max(1, Number(student.installmentsCount || state.settings.academicMonths) || 1);
+  const monthlyAmount = totalFee > 0 ? Math.ceil(totalFee / months) : 0;
+  const firstDueDate = student.firstDueDate || student.enrollDate || state.settings.academicStartDate || todayISO();
+
+  if (remaining <= 0 || totalFee <= 0) {
+    return { months, monthlyAmount, remaining: 0, paidCount: months, nextInstallmentNo: null, nextDueDate: null, daysUntilDue: null, status: 'paid' };
+  }
+
+  const paidCount = monthlyAmount > 0 ? Math.min(months - 1, Math.floor(paidAmount / monthlyAmount)) : 0;
+  const nextInstallmentNo = paidCount + 1;
+  const nextDueDate = addMonthsISO(firstDueDate, paidCount);
+  const daysUntilDue = daysBetweenISO(todayISO(), nextDueDate);
+  const alertDays = Math.max(1, Number(state.settings.installmentAlertDays) || 7);
+
+  let status = 'upcoming';
+  if (daysUntilDue < 0) status = 'overdue';
+  else if (daysUntilDue <= alertDays) status = 'due_soon';
+
+  return { months, monthlyAmount, remaining, paidCount, nextInstallmentNo, nextDueDate, daysUntilDue, status };
+}
+
+function getDueInstallmentAlerts() {
+  return state.students
+    .map((s) => ({ student: s, info: getStudentInstallmentInfo(s) }))
+    .filter((x) => x.info.status === 'overdue' || x.info.status === 'due_soon')
+    .sort((a, b) => a.info.daysUntilDue - b.info.daysUntilDue);
 }
 
 // Default Demo Data
@@ -64,8 +246,20 @@ function getDefaultState() {
   return {
     settings: {
       instituteName: 'معهد النخبة للتدريس الخصوصي',
+      instituteLogo: '',
       currency: 'د.ع',
       salaryBasis: 'paid', // 'paid' | 'total'
+      shiftStart: '15:00', // 3:00 م
+      shiftEnd: '20:30',   // 8:30 م
+      adminPhone: '',
+      academicYearName: '2026 - 2027',
+      academicStartDate: '2026-09-01',
+      academicEndDate: '2027-06-30',
+      academicMonths: 10,
+      registrationOpenDate: '2026-08-01',
+      registrationCloseDate: '2027-02-01',
+      installmentAlertDays: 7,
+      autoWhatsAppOnCheckout: true,
       pinCode: '' // فارغ = بدون قفل
     },
     teachers: [
@@ -131,7 +325,12 @@ function getDefaultState() {
         id: 's1',
         name: 'مصطفى أحمد كريم',
         classId: 'c1',
+        barcode: 'STD-1001',
         guardianPhone: '07701112233',
+        enrollDate: '2026-09-01',
+        enrollEndDate: '2027-06-30',
+        firstDueDate: '2026-09-01',
+        installmentsCount: 10,
         totalFee: 500000,
         paidAmount: 350000,
         notes: 'ملتزم ومستوى ممتاز'
@@ -140,7 +339,12 @@ function getDefaultState() {
         id: 's2',
         name: 'زهراء حسين علي',
         classId: 'c1',
+        barcode: 'STD-1002',
         guardianPhone: '07802223344',
+        enrollDate: '2026-09-01',
+        enrollEndDate: '2027-06-30',
+        firstDueDate: '2026-09-01',
+        installmentsCount: 10,
         totalFee: 500000,
         paidAmount: 500000,
         notes: 'سددت القسط بالكامل'
@@ -149,7 +353,12 @@ function getDefaultState() {
         id: 's3',
         name: 'حيدر محمد جاسم',
         classId: 'c2',
+        barcode: 'STD-1003',
         guardianPhone: '07713334455',
+        enrollDate: '2026-09-01',
+        enrollEndDate: '2027-06-30',
+        firstDueDate: '2026-09-01',
+        installmentsCount: 10,
         totalFee: 450000,
         paidAmount: 200000,
         notes: 'متبقي قسط ثاني'
@@ -158,7 +367,12 @@ function getDefaultState() {
         id: 's4',
         name: 'نور الهدى سعد',
         classId: 'c2',
+        barcode: 'STD-1004',
         guardianPhone: '07814445566',
+        enrollDate: '2026-09-01',
+        enrollEndDate: '2027-06-30',
+        firstDueDate: '2026-09-01',
+        installmentsCount: 10,
         totalFee: 450000,
         paidAmount: 450000,
         notes: ''
@@ -167,7 +381,12 @@ function getDefaultState() {
         id: 's5',
         name: 'يوسف طارق محمود',
         classId: 'c3',
+        barcode: 'STD-1005',
         guardianPhone: '07725556677',
+        enrollDate: '2026-09-01',
+        enrollEndDate: '2027-06-30',
+        firstDueDate: '2026-09-01',
+        installmentsCount: 10,
         totalFee: 300000,
         paidAmount: 150000,
         notes: ''
@@ -187,6 +406,9 @@ function getDefaultState() {
     ],
     attendance: {
       [`${today}::c1`]: { s1: 'present', s2: 'present' }
+    },
+    attendanceTimes: {
+      [`${today}::c1`]: { s1: { checkIn: '15:05', checkOut: null }, s2: { checkIn: '15:00', checkOut: null } }
     },
     exams: [
       {
@@ -231,12 +453,26 @@ function loadState() {
     if (!raw) return getDefaultState();
     const parsed = JSON.parse(raw);
     const def = getDefaultState();
+    const students = (parsed.students || []).map((s, i) => ({
+      ...s,
+      barcode: s.barcode || `STD-${1001 + i}`,
+      installmentsCount: s.installmentsCount || parsed.settings?.academicMonths || def.settings.academicMonths,
+      enrollDate: s.enrollDate || parsed.settings?.academicStartDate || todayISO(),
+      enrollEndDate: s.enrollEndDate || parsed.settings?.academicEndDate || def.settings.academicEndDate,
+      firstDueDate: s.firstDueDate || s.enrollDate || parsed.settings?.academicStartDate || todayISO()
+    }));
+    const expenses = (parsed.expenses || []).map((ex, i) => ({
+      ...ex,
+      voucherNo: ex.voucherNo || String(2001 + i)
+    }));
     return {
       ...def,
       ...parsed,
       settings: { ...def.settings, ...(parsed.settings || {}) },
-      expenses: parsed.expenses || [],
-      teacherPayouts: parsed.teacherPayouts || []
+      students,
+      expenses,
+      teacherPayouts: parsed.teacherPayouts || [],
+      attendanceTimes: parsed.attendanceTimes || {}
     };
   } catch {
     return getDefaultState();
@@ -272,8 +508,8 @@ function closeModal() {
   document.getElementById('modal-body').innerHTML = '';
 }
 
-// Salary Calculation Engine
-function calculateTeacherStats(teacher) {
+// Salary Calculation Engine (Supports percent, per_student, hourly shift time, and daily students)
+function calculateTeacherStats(teacher, refDate = todayISO()) {
   const teacherClasses = state.classes.filter((c) => c.teacherId === teacher.id);
   const classIds = new Set(teacherClasses.map((c) => c.id));
   const teacherStudents = state.students.filter((s) => classIds.has(s.classId));
@@ -285,14 +521,79 @@ function calculateTeacherStats(teacher) {
     totalPaid += Number(s.paidAmount) || 0;
   });
 
+  // Daily attendance & monthly worked shift hours
+  const monthPrefix = String(refDate).slice(0, 7);
+  const dailyStudentCount = getTeacherDailyStudents(teacher.id, refDate);
+  const shiftMetricsBase = calcShiftMetrics(state.settings.shiftStart, state.settings.shiftEnd);
+  const shiftDurationMinutes = shiftMetricsBase.shiftDuration;
+
+  const teacherLogsMonth = (state.staffLogs || []).filter(
+    (l) => l.teacherId === teacher.id && String(l.date || '').startsWith(monthPrefix)
+  );
+  const todayLogs = (state.staffLogs || []).filter(
+    (l) => l.teacherId === teacher.id && l.date === refDate
+  );
+
+  let workedMinutesMonth = 0;
+  let lateMinutesMonth = 0;
+  let monthlyPresentStudentVisits = 0;
+  const workedDaysSet = new Set();
+
+  teacherLogsMonth.forEach((l) => {
+    workedDaysSet.add(l.date);
+    const m = calcShiftMetrics(l.checkIn, l.checkOut);
+    workedMinutesMonth += Number(l.workedMinutes ?? m.workedMinutes) || 0;
+    lateMinutesMonth += Number(l.lateMinutes ?? m.lateMinutes) || 0;
+    const sc = l.studentsCount !== undefined ? Number(l.studentsCount) : getTeacherDailyStudents(teacher.id, l.date);
+    monthlyPresentStudentVisits += sc || 0;
+  });
+
+  // Also count attendance days even if teacher didn't scan barcode yet
+  let attendanceStudentVisitsMonth = 0;
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    const [dStr, cid] = key.split('::');
+    if (String(dStr || '').startsWith(monthPrefix) && classIds.has(cid)) {
+      Object.values(rec || {}).forEach((st) => {
+        if (st === 'present') attendanceStudentVisitsMonth += 1;
+      });
+    }
+  });
+  const effectiveMonthlyVisits = Math.max(monthlyPresentStudentVisits, attendanceStudentVisitsMonth);
+
+  let workedMinutesToday = 0;
+  todayLogs.forEach((l) => {
+    const m = calcShiftMetrics(l.checkIn, l.checkOut);
+    workedMinutesToday += Number(l.workedMinutes ?? m.workedMinutes) || 0;
+  });
+
+  const workedHoursMonth = +(workedMinutesMonth / 60).toFixed(2);
   const basisAmount = state.settings.salaryBasis === 'total' ? totalFees : totalPaid;
+  const rate = Number(teacher.salaryValue) || 0;
+
   let salary = 0;
+  let dailyEstimatedPay = 0;
+  const avgFee = teacherStudents.length ? totalFees / teacherStudents.length : 0;
+
   if (teacher.salaryMode === 'percent') {
-    salary = Math.round((basisAmount * (Number(teacher.salaryValue) || 0)) / 100);
+    salary = Math.round((basisAmount * rate) / 100);
+    dailyEstimatedPay = Math.round(((dailyStudentCount * avgFee) * rate) / 100 / Math.max(1, state.settings.academicMonths || 10));
+  } else if (teacher.salaryMode === 'per_student') {
+    salary = teacherStudents.length * rate;
+    dailyEstimatedPay = dailyStudentCount * rate;
+  } else if (teacher.salaryMode === 'hourly') {
+    salary = Math.round((workedMinutesMonth / 60) * rate);
+    dailyEstimatedPay = Math.round(((workedMinutesToday || shiftDurationMinutes) / 60) * rate);
+  } else if (teacher.salaryMode === 'daily_students_percent') {
+    // نسبة من حصة كل طالب حاضر باليوم (محسوبة من عدد الطلاب اليومي × متوسط قسط الدرس)
+    const perSessionFee = avgFee / 24;
+    salary = Math.round((effectiveMonthlyVisits * perSessionFee * rate) / 100);
+    dailyEstimatedPay = Math.round((dailyStudentCount * perSessionFee * rate) / 100);
   } else {
-    salary = teacherStudents.length * (Number(teacher.salaryValue) || 0);
+    salary = Math.round((basisAmount * rate) / 100);
+    dailyEstimatedPay = 0;
   }
 
+  // Factor shift completion hint for display
   const paidOut = (state.teacherPayouts || [])
     .filter((p) => p.teacherId === teacher.id)
     .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
@@ -300,6 +601,15 @@ function calculateTeacherStats(teacher) {
   return {
     classCount: teacherClasses.length,
     studentCount: teacherStudents.length,
+    dailyStudentCount,
+    monthlyPresentStudentVisits: effectiveMonthlyVisits,
+    workedMinutesToday,
+    workedMinutesMonth,
+    workedHoursMonth,
+    daysWorkedMonth: workedDaysSet.size,
+    lateMinutesMonth,
+    shiftDurationMinutes,
+    dailyEstimatedPay,
     totalFees,
     totalPaid,
     remaining: Math.max(0, totalFees - totalPaid),
@@ -350,14 +660,12 @@ function switchView(viewName) {
 
 function renderHeader() {
   document.getElementById('header-institute-name').textContent = state.settings.instituteName;
-  const now = new Date();
-  const dateStr = now.toLocaleDateString('ar-IQ', {
-    weekday: 'long',
-    year: 'numeric',
-    month: 'short',
-    day: 'numeric'
-  });
-  document.getElementById('header-date').textContent = dateStr;
+  const logoEl = document.getElementById('header-brand-logo');
+  if (logoEl) logoEl.innerHTML = getInstituteLogoHtml(24);
+  const pinLogo = document.getElementById('pin-brand-logo');
+  if (pinLogo && state.settings.instituteLogo) pinLogo.innerHTML = getInstituteLogoHtml(26);
+  const shiftStr = `الدوام: ${formatTime12h(state.settings.shiftStart)} - ${formatTime12h(state.settings.shiftEnd)}`;
+  document.getElementById('header-date').textContent = `${state.settings.academicYearName || ''} • ${shiftStr}`;
 }
 
 function renderCurrentView() {
@@ -372,16 +680,39 @@ function renderCurrentView() {
 /* ==========================================================================
    1. HOME VIEW
    ========================================================================== */
+function sendAdminInstallmentsAlert() {
+  const alerts = getDueInstallmentAlerts();
+  const phone = state.settings.adminPhone;
+  if (!phone) {
+    showToast('يرجى إدخال رقم واتساب إدارة المعهد في الإعدادات أولاً', 'error');
+    openSettingsModal();
+    return;
+  }
+  if (alerts.length === 0) {
+    showToast('لا توجد أقساط مستحقة أو متأخرة حالياً', 'success');
+    return;
+  }
+  const lines = alerts.slice(0, 15).map((a, idx) => {
+    const cls = state.classes.find((c) => c.id === a.student.classId);
+    const statusTxt = a.info.daysUntilDue < 0 ? `متأخر ${Math.abs(a.info.daysUntilDue)} يوم` : `مستحق خلال ${a.info.daysUntilDue} يوم`;
+    return `${idx + 1}. ${a.student.name} (${cls?.name || ''})\n   القسط #${a.info.nextInstallmentNo}: ${formatMoney(a.info.monthlyAmount)} • ${statusTxt} (${a.info.nextDueDate})`;
+  });
+  const msg = `تنبيه أقساط - ${state.settings.instituteName}\nالتاريخ: ${todayISO()}\nعدد الطلبة المستحقين: ${alerts.length}\n\n${lines.join('\n')}\n\nيرجى المتابعة مع أولياء الأمور.`;
+  openWhatsApp(phone, msg);
+}
+
 function renderHome() {
   const fin = getAllFinanceSummary();
   const today = todayISO();
   const presentStaff = state.staffLogs.filter((l) => l.date === today && !l.checkOut).length;
   const debtors = state.students.filter((s) => (Number(s.totalFee) || 0) > (Number(s.paidAmount) || 0));
+  const alerts = getDueInstallmentAlerts();
+  const overdueCount = alerts.filter((a) => a.info.status === 'overdue').length;
 
   const el = document.getElementById('view-home');
   el.innerHTML = `
     <div class="card-hero">
-      <div class="hero-label">إجمالي الأقساط المحصلة</div>
+      <div class="hero-label">إجمالي الأقساط المحصلة • السنة ${escapeHTML(state.settings.academicYearName || '')}</div>
       <div class="hero-value">${formatMoney(fin.totalCollected)}</div>
       <div class="hero-row">
         <div>
@@ -395,6 +726,22 @@ function renderHome() {
       </div>
     </div>
 
+    ${
+      alerts.length > 0
+        ? `
+        <div class="alert-banner ${overdueCount > 0 ? 'danger' : ''}">
+          <div class="alert-banner-top">
+            <strong style="font-size:0.88rem;">🔔 تنبيه الأقساط (${alerts.length}) ${overdueCount > 0 ? `• متأخر: ${overdueCount}` : ''}</strong>
+            <button class="btn btn-sm btn-whatsapp" onclick="sendAdminInstallmentsAlert()">تنبيه الإدارة</button>
+          </div>
+          <div style="font-size:0.78rem; line-height:1.5;">
+            ${alerts.slice(0, 2).map((a) => `• <strong>${escapeHTML(a.student.name)}</strong> — قسط ${formatMoney(a.info.monthlyAmount)} (${a.info.daysUntilDue < 0 ? `متأخر ${Math.abs(a.info.daysUntilDue)} يوم` : `بعد ${a.info.daysUntilDue} يوم`})`).join('<br/>')}
+          </div>
+        </div>
+        `
+        : ''
+    }
+
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-label">إجمالي الطلاب</div>
@@ -404,7 +751,7 @@ function renderHome() {
       <div class="stat-card">
         <div class="stat-label">الكادر التدريسي</div>
         <div class="stat-value">${state.teachers.length}</div>
-        <div class="stat-sub">${presentStaff} متواجد الآن بالمعهد</div>
+        <div class="stat-sub">${presentStaff} متواجد • ${formatTime12h(state.settings.shiftStart)}-${formatTime12h(state.settings.shiftEnd)}</div>
       </div>
     </div>
 
@@ -416,25 +763,25 @@ function renderHome() {
         <span class="action-icon bg-teal">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><rect x="3" y="3" width="7" height="7"/><rect x="14" y="3" width="7" height="7"/><rect x="3" y="14" width="7" height="7"/><path d="M14 14h7v7h-7z"/></svg>
         </span>
-        <span>مسح باركود أستاذ</span>
+        <span>مسح باركود دخول/خروج</span>
       </button>
       <button class="action-tile" onclick="openStudentModal()">
         <span class="action-icon bg-amber">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M16 21v-2a4 4 0 0 0-4-4H5a4 4 0 0 0-4 4v2"/><circle cx="8.5" cy="7" r="4"/><line x1="20" y1="8" x2="20" y2="14"/><line x1="23" y1="11" x2="17" y2="11"/></svg>
         </span>
-        <span>تسجيل طالب جديد</span>
+        <span>استمارة تسجيل طالب</span>
       </button>
       <button class="action-tile" onclick="switchView('attendance')">
         <span class="action-icon bg-green">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><path d="M9 11l3 3L22 4"/><path d="M21 12v7a2 2 0 0 1-2 2H5a2 2 0 0 1-2-2V5a2 2 0 0 1 2-2h11"/></svg>
         </span>
-        <span>تسجيل الحضور اليومي</span>
+        <span>دوام وحضور الطلاب</span>
       </button>
       <button class="action-tile" onclick="openExpenseModal()">
         <span class="action-icon bg-red">
           <svg width="20" height="20" viewBox="0 0 24 24" fill="none" stroke="currentColor" stroke-width="2"><line x1="12" y1="1" x2="12" y2="23"/><path d="M17 5H9.5a3.5 3.5 0 0 0 0 7h5a3.5 3.5 0 0 1 0 7H6"/></svg>
         </span>
-        <span>تسجيل مصروفات</span>
+        <span>تسجيل مدفوعات</span>
       </button>
     </div>
 
@@ -449,18 +796,18 @@ function renderHome() {
             .slice(0, 4)
             .map((s) => {
               const cls = state.classes.find((c) => c.id === s.classId);
-              const rem = (Number(s.totalFee) || 0) - (Number(s.paidAmount) || 0);
+              const inst = getStudentInstallmentInfo(s);
               return `
                 <div class="item-card">
                   <div class="item-top">
                     <div>
                       <h3 class="item-title">${escapeHTML(s.name)}</h3>
-                      <div class="item-meta">${escapeHTML(cls?.name || 'بدون صف')} • ولي الأمر: ${escapeHTML(s.guardianPhone)}</div>
+                      <div class="item-meta">${escapeHTML(cls?.name || 'بدون صف')} • القسط الشهري: ${formatMoney(inst.monthlyAmount)}${inst.nextDueDate ? ` • الموعد: ${inst.nextDueDate}` : ''}</div>
                     </div>
-                    <span class="badge badge-warning">باقي ${formatMoney(rem)}</span>
+                    <span class="badge ${inst.status === 'overdue' ? 'badge-danger' : 'badge-warning'}">باقي ${formatMoney(inst.remaining)}</span>
                   </div>
                   <div class="item-actions">
-                    <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">استلام دفعة</button>
+                    <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">وصل استلام / قبض</button>
                     <button class="btn btn-sm btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">تبليغ واتساب</button>
                   </div>
                 </div>
@@ -601,7 +948,7 @@ function renderStudentsList() {
                   <div class="item-top">
                     <div>
                       <h3 class="item-title">${escapeHTML(s.name)}</h3>
-                      <div class="item-meta">${escapeHTML(cls?.name || 'بدون صف')} • ولي الأمر: ${escapeHTML(s.guardianPhone)}</div>
+                      <div class="item-meta">${escapeHTML(cls?.name || 'بدون صف')} • ولي الأمر: ${escapeHTML(s.guardianPhone)} • كود: <strong>${escapeHTML(s.barcode || '')}</strong></div>
                     </div>
                     ${badge}
                   </div>
@@ -611,17 +958,27 @@ function renderStudentsList() {
                       <div class="mini-stat-val">${formatMoney(total)}</div>
                     </div>
                     <div>
-                      <div class="mini-stat-label">شكد دافع</div>
+                      <div class="mini-stat-label">المدفوع</div>
                       <div class="mini-stat-val" style="color:var(--success)">${formatMoney(paid)}</div>
                     </div>
                     <div>
-                      <div class="mini-stat-label">شكد باقي</div>
-                      <div class="mini-stat-val" style="color:${rem > 0 ? 'var(--danger)' : 'var(--success)'}">${formatMoney(rem)}</div>
+                      <div class="mini-stat-label">القسط الشهري (${getStudentInstallmentInfo(s).months} شهر)</div>
+                      <div class="mini-stat-val" style="color:${rem > 0 ? 'var(--primary)' : 'var(--success)'}">${formatMoney(getStudentInstallmentInfo(s).monthlyAmount)}</div>
                     </div>
                   </div>
+                  ${(() => {
+                    const inst = getStudentInstallmentInfo(s);
+                    if (inst.status === 'paid') return '';
+                    const lbl = inst.status === 'overdue'
+                      ? `متأخر ${Math.abs(inst.daysUntilDue)} يوم (${inst.nextDueDate})`
+                      : `القسط #${inst.nextInstallmentNo} يستحق: ${inst.nextDueDate}`;
+                    return `<div class="item-meta" style="margin-bottom:8px; color:${inst.status === 'overdue' ? 'var(--danger)' : 'var(--accent)'}; font-weight:700;">📅 ${lbl}</div>`;
+                  })()}
                   <div class="item-actions">
-                    <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">استلام قسط</button>
-                    <button class="btn btn-sm btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">تبليغ واتساب</button>
+                    <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">وصل قبض</button>
+                    <button class="btn btn-sm btn-secondary" onclick="openStudentRegistrationForm('${s.id}')">الاستمارة</button>
+                    <button class="btn btn-sm btn-secondary" onclick="openStudentQrCard('${s.id}')">باركود</button>
+                    <button class="btn btn-sm btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">واتساب</button>
                     <button class="btn btn-sm btn-secondary" onclick="openStudentModal('${s.id}')">تعديل</button>
                     <button class="btn btn-sm btn-danger" onclick="deleteStudent('${s.id}')">حذف</button>
                   </div>
@@ -735,28 +1092,64 @@ function openStudentModal(studentId = null) {
   const st = studentId ? state.students.find((s) => s.id === studentId) : null;
   const defaultClass = st?.classId || state.classes[0]?.id || '';
   const defaultFee = st?.totalFee ?? state.classes.find((c) => c.id === defaultClass)?.defaultFee ?? 500000;
+  const autoCode = `STD-${Math.floor(1000 + Math.random() * 9000)}`;
+  const defStart = st?.enrollDate || state.settings.academicStartDate || todayISO();
+  const defEnd = st?.enrollEndDate || state.settings.academicEndDate || addMonthsISO(defStart, 10);
+  const defMonths = st?.installmentsCount || state.settings.academicMonths || monthsBetweenISO(defStart, defEnd);
 
   const classOpts = state.classes
     .map((c) => `<option value="${c.id}" data-fee="${c.defaultFee}" ${defaultClass === c.id ? 'selected' : ''}>${escapeHTML(c.name)}</option>`)
     .join('');
 
   openModal(
-    st ? 'تعديل بيانات الطالب' : 'تسجيل طالب جديد',
+    st ? 'تعديل استمارة الطالب' : 'استمارة تسجيل طالب جديد',
     `
     <form onsubmit="saveStudentForm(event, '${studentId || ''}')">
       <div class="form-group">
         <label class="form-label">اسم الطالب الثلاثي</label>
         <input required name="name" class="input" placeholder="مثال: علي حسن كاظم" value="${escapeHTML(st?.name || '')}" />
       </div>
-      <div class="form-group">
-        <label class="form-label">الصف / الكروب</label>
-        <select required name="classId" class="select" onchange="if(!'${studentId || ''}'){ const opt=this.options[this.selectedIndex]; if(opt.dataset.fee) this.form.totalFee.value=opt.dataset.fee; }">
-          ${classOpts || '<option value="">يرجى إنشاء صف أولاً</option>'}
-        </select>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">الصف / الكروب</label>
+          <select required name="classId" class="select" onchange="if(!'${studentId || ''}'){ const opt=this.options[this.selectedIndex]; if(opt.dataset.fee) this.form.totalFee.value=opt.dataset.fee; }">
+            ${classOpts || '<option value="">يرجى إنشاء صف أولاً</option>'}
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">كود باركود الطالب</label>
+          <input required name="barcode" class="input" value="${escapeHTML(st?.barcode || autoCode)}" />
+        </div>
       </div>
-      <div class="form-group">
-        <label class="form-label">رقم هاتف ولي الأمر (للتبليغات والواتساب)</label>
-        <input required type="tel" name="guardianPhone" class="input" placeholder="0770xxxxxxx" value="${escapeHTML(st?.guardianPhone || '')}" />
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">اسم ولي الأمر</label>
+          <input name="guardianName" class="input" placeholder="مثال: حسن كاظم" value="${escapeHTML(st?.guardianName || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">هاتف ولي الأمر (واتساب)</label>
+          <input required type="tel" name="guardianPhone" class="input" placeholder="0770xxxxxxx" value="${escapeHTML(st?.guardianPhone || '')}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">المدرسة</label>
+          <input name="school" class="input" placeholder="اسم المدرسة" value="${escapeHTML(st?.school || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">عنوان السكن</label>
+          <input name="address" class="input" placeholder="المنطقة / الحي" value="${escapeHTML(st?.address || '')}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">تاريخ بدء التسجيل</label>
+          <input type="date" name="enrollDate" class="input" value="${escapeHTML(defStart)}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">انتهاء السنة الدراسية</label>
+          <input type="date" name="enrollEndDate" class="input" value="${escapeHTML(defEnd)}" />
+        </div>
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -768,11 +1161,21 @@ function openStudentModal(studentId = null) {
           <input required type="number" min="0" name="paidAmount" class="input" value="${st?.paidAmount ?? 0}" />
         </div>
       </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">عدد الأقساط (الأشهر)</label>
+          <input required type="number" min="1" max="24" name="installmentsCount" class="input" value="${defMonths}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">موعد استحقاق أول قسط</label>
+          <input type="date" name="firstDueDate" class="input" value="${escapeHTML(st?.firstDueDate || defStart)}" />
+        </div>
+      </div>
       <div class="form-group">
         <label class="form-label">ملاحظات</label>
         <input name="notes" class="input" placeholder="اختياري..." value="${escapeHTML(st?.notes || '')}" />
       </div>
-      <button type="submit" class="btn btn-primary btn-block">${st ? 'حفظ التعديلات' : 'إضافة الطالب'}</button>
+      <button type="submit" class="btn btn-primary btn-block">${st ? 'حفظ التعديلات' : 'حفظ وفتح استمارة الطالب'}</button>
     </form>
   `
   );
@@ -781,13 +1184,23 @@ function openStudentModal(studentId = null) {
 function saveStudentForm(e, studentId) {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const existing = studentId ? state.students.find((s) => s.id === studentId) : null;
   const data = {
+    ...(existing || {}),
     id: studentId || uid('s'),
     name: fd.get('name').trim(),
     classId: fd.get('classId'),
+    barcode: fd.get('barcode').trim(),
+    guardianName: fd.get('guardianName').trim(),
     guardianPhone: fd.get('guardianPhone').trim(),
+    school: fd.get('school').trim(),
+    address: fd.get('address').trim(),
+    enrollDate: fd.get('enrollDate'),
+    enrollEndDate: fd.get('enrollEndDate'),
     totalFee: Number(fd.get('totalFee')) || 0,
     paidAmount: Number(fd.get('paidAmount')) || 0,
+    installmentsCount: Math.max(1, Number(fd.get('installmentsCount')) || state.settings.academicMonths || 10),
+    firstDueDate: fd.get('firstDueDate') || fd.get('enrollDate'),
     notes: fd.get('notes').trim()
   };
 
@@ -795,23 +1208,118 @@ function saveStudentForm(e, studentId) {
     const idx = state.students.findIndex((s) => s.id === studentId);
     if (idx !== -1) state.students[idx] = data;
     showToast('تم تحديث بيانات الطالب', 'success');
+    saveState();
+    closeModal();
+    renderCurrentView();
   } else {
     state.students.push(data);
     if (data.paidAmount > 0) {
       state.payments.unshift({
         id: uid('p'),
-        receiptNo: String(1000 + state.payments.length + 1),
+        receiptNo: String(1001 + state.payments.length),
         studentId: data.id,
         amount: data.paidAmount,
         date: todayISO(),
+        time: new Date().toTimeString().slice(0, 5),
+        paymentMethod: 'نقدي',
         note: 'دفعة عند التسجيل'
       });
     }
+    saveState();
     showToast('تم تسجيل الطالب بنجاح', 'success');
+    renderCurrentView();
+    openStudentRegistrationForm(data.id);
   }
-  saveState();
-  closeModal();
-  renderCurrentView();
+}
+
+function openStudentRegistrationForm(studentId) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cls = state.classes.find((c) => c.id === s.classId);
+  const teacher = state.teachers.find((t) => t.id === cls?.teacherId);
+  const inst = getStudentInstallmentInfo(s);
+  const qrPayload = buildDeepLinkUrl('student_checkin', s.barcode || s.id);
+  const qrHtml = createQrSvgHtml(qrPayload);
+
+  openModal(
+    'استمارة تسجيل طالب',
+    `
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.98rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">السنة الدراسية: ${escapeHTML(state.settings.academicYearName || '')}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">استمارة تسجيل طالب</span>
+      </div>
+      <div class="doc-grid">
+        <div class="doc-field full"><div class="doc-field-label">اسم الطالب الثلاثي</div><div class="doc-field-val">${escapeHTML(s.name)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الصف / الكروب</div><div class="doc-field-val">${escapeHTML(cls?.name || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الأستاذ / المادة</div><div class="doc-field-val">${escapeHTML(teacher?.name || cls?.subject || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">اسم ولي الأمر</div><div class="doc-field-val">${escapeHTML(s.guardianName || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">هاتف ولي الأمر</div><div class="doc-field-val">${escapeHTML(s.guardianPhone)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المدرسة</div><div class="doc-field-val">${escapeHTML(s.school || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">العنوان</div><div class="doc-field-val">${escapeHTML(s.address || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">تاريخ بدء التسجيل</div><div class="doc-field-val">${escapeHTML(s.enrollDate || state.settings.academicStartDate)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">نهاية السنة / الدورة</div><div class="doc-field-val">${escapeHTML(s.enrollEndDate || state.settings.academicEndDate)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">القسط الكلي</div><div class="doc-field-val">${formatMoney(s.totalFee)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الواصل / المتبقي</div><div class="doc-field-val">${formatMoney(s.paidAmount)} / ${formatMoney(inst.remaining)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">عدد الأقساط الشهرية</div><div class="doc-field-val">${inst.months} شهر × ${formatMoney(inst.monthlyAmount)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">أول موعد قسط</div><div class="doc-field-val">${escapeHTML(s.firstDueDate || s.enrollDate || '-')}</div></div>
+        ${s.notes ? `<div class="doc-field full"><div class="doc-field-label">ملاحظات</div><div class="doc-field-val">${escapeHTML(s.notes)}</div></div>` : ''}
+      </div>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; border:1px dashed var(--border); border-radius:10px; padding:8px 12px; margin-top:8px;">
+        <div style="font-size:0.74rem; color:var(--text-muted);">
+          <div>كود الطالب للدوام اليومي: <strong style="color:#0f172a; font-family:monospace;">${escapeHTML(s.barcode || '-')}</strong></div>
+          <div>أوقات الدوام: ${formatTime12h(state.settings.shiftStart)} – ${formatTime12h(state.settings.shiftEnd)}</div>
+        </div>
+        <div style="width:74px; flex-shrink:0;" class="qr-mini">${qrHtml}</div>
+      </div>
+      <div class="doc-signatures">
+        <div>توقيع ولي الأمر<div class="sig-line">الاسم والتوقيع</div></div>
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button class="btn btn-primary" onclick="window.print()">طباعة الاستمارة</button>
+      <button class="btn btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">إرسال ملخص واتساب</button>
+    </div>
+  `
+  );
+}
+
+function openStudentQrCard(studentId) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cls = state.classes.find((c) => c.id === s.classId);
+  const qrPayload = buildDeepLinkUrl('student_checkin', s.barcode || s.id);
+  const qrHtml = createQrSvgHtml(qrPayload);
+
+  openModal(
+    'بطاقة باركود الطالب',
+    `
+    <div class="id-card-preview">
+      <div class="id-card-banner">
+        <div class="id-card-logo">${getInstituteLogoHtml(22)}</div>
+        <div style="text-align:right;">
+          <div style="font-weight:800; font-size:0.9rem;">${escapeHTML(state.settings.instituteName)}</div>
+          <div style="font-size:0.7rem; opacity:0.9;">بطاقة طالب • ${escapeHTML(state.settings.academicYearName || '')}</div>
+        </div>
+      </div>
+      <div class="id-card-body">
+        <h3 style="margin:6px 0 2px; font-size:1.1rem;">${escapeHTML(s.name)}</h3>
+        <div style="font-size:0.84rem; color:var(--primary); font-weight:700;">${escapeHTML(cls?.name || '-')}</div>
+        <div class="id-card-shift">الدوام: ${formatTime12h(state.settings.shiftStart)} - ${formatTime12h(state.settings.shiftEnd)}</div>
+        <div class="qr-box">${qrHtml}</div>
+        <div style="font-family:monospace; font-weight:800; font-size:0.92rem;">${escapeHTML(s.barcode || s.id)}</div>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-block no-print" onclick="window.print()">طباعة بطاقة الطالب</button>
+  `
+  );
 }
 
 function deleteStudent(studentId) {
@@ -825,25 +1333,38 @@ function deleteStudent(studentId) {
 function openPaymentModal(studentId) {
   const s = state.students.find((st) => st.id === studentId);
   if (!s) return;
-  const rem = Math.max(0, (Number(s.totalFee) || 0) - (Number(s.paidAmount) || 0));
+  const inst = getStudentInstallmentInfo(s);
+  const rem = inst.remaining;
+  const suggest = rem > 0 ? Math.min(rem, inst.monthlyAmount || rem) : 0;
 
   openModal(
-    'استلام دفعة / قسط',
+    `وصل استلام وقبض: ${s.name}`,
     `
     <div class="card" style="background:var(--surface-muted)">
-      <div class="item-title">${escapeHTML(s.name)}</div>
-      <div class="item-meta">المدفوع حالياً: ${formatMoney(s.paidAmount)} • المتبقي: <strong>${formatMoney(rem)}</strong></div>
+      <div class="item-meta">القسط الكلي: <strong>${formatMoney(s.totalFee)}</strong> • المدفوع: ${formatMoney(s.paidAmount)} • المتبقي: <strong style="color:var(--danger)">${formatMoney(rem)}</strong></div>
+      <div class="item-meta" style="margin-top:4px;">القسط الشهري: <strong>${formatMoney(inst.monthlyAmount)}</strong> (${inst.months} شهر) ${inst.nextDueDate ? `• موعد القسط #${inst.nextInstallmentNo}: <strong>${inst.nextDueDate}</strong>` : ''}</div>
     </div>
     <form onsubmit="savePaymentForm(event, '${s.id}')">
-      <div class="form-group">
-        <label class="form-label">مبلغ الدفعة (د.ع)</label>
-        <input required type="number" min="1" name="amount" class="input" value="${rem > 0 ? rem : 0}" />
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">مبلغ الدفعة (د.ع)</label>
+          <input required type="number" min="1" name="amount" class="input" value="${suggest}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">طريقة الدفع</label>
+          <select name="paymentMethod" class="select">
+            <option value="نقدي">نقدي</option>
+            <option value="زين كاش">زين كاش</option>
+            <option value="تحويل مصرفي">تحويل مصرفي</option>
+            <option value="أخرى">أخرى</option>
+          </select>
+        </div>
       </div>
       <div class="form-group">
-        <label class="form-label">ملاحظة / تفاصيل</label>
-        <input name="note" class="input" placeholder="مثال: القسط الثاني" />
+        <label class="form-label">البيان / ملاحظة الوصل</label>
+        <input name="note" class="input" value="${inst.nextInstallmentNo ? `القسط رقم ${inst.nextInstallmentNo}` : 'دفعة قسط دراسي'}" />
       </div>
-      <button type="submit" class="btn btn-primary btn-block">تأكيد وإصدار وصل قبض</button>
+      <button type="submit" class="btn btn-primary btn-block">تأكيد القبض وإصدار الوصل</button>
     </form>
   `
   );
@@ -860,15 +1381,17 @@ function savePaymentForm(e, studentId) {
   s.paidAmount = (Number(s.paidAmount) || 0) + amount;
   const payment = {
     id: uid('p'),
-    receiptNo: String(1000 + state.payments.length + 1),
+    receiptNo: String(1001 + state.payments.length),
     studentId: s.id,
     amount,
     date: todayISO(),
+    time: new Date().toTimeString().slice(0, 5),
+    paymentMethod: fd.get('paymentMethod') || 'نقدي',
     note
   };
   state.payments.unshift(payment);
   saveState();
-  showToast(`تم استلام ${formatMoney(amount)} بنجاح`, 'success');
+  showToast(`تم استلام ${formatMoney(amount)} وإصدار وصل القبض`, 'success');
   renderCurrentView();
   openReceiptModal(payment.id);
 }
@@ -881,19 +1404,34 @@ function openReceiptModal(paymentId) {
   const rem = s ? Math.max(0, (Number(s.totalFee) || 0) - (Number(s.paidAmount) || 0)) : 0;
 
   openModal(
-    'وصل قبض رسمي',
+    'وصل استلام وقبض رسمي',
     `
-    <div class="receipt-box">
-      <div class="receipt-header">
-        <div style="font-weight:800; font-size:1rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
-        <div style="font-size:0.8rem; color:var(--text-muted);">وصل قبض قسط دراسي • رقم #${escapeHTML(p.receiptNo || p.id.slice(-4))}</div>
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.98rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">رقم الوصل: #${escapeHTML(p.receiptNo || p.id.slice(-4))} • ${escapeHTML(p.date)} ${p.time ? `(${formatTime12h(p.time)})` : ''}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">وصل استلام / قبض</span>
       </div>
-      <div class="receipt-row"><span>التاريخ</span><strong>${p.date}</strong></div>
-      <div class="receipt-row"><span>اسم الطالب</span><strong>${escapeHTML(s?.name || '-')}</strong></div>
-      <div class="receipt-row"><span>الصف / الكروب</span><strong>${escapeHTML(cls?.name || '-')}</strong></div>
-      <div class="receipt-row"><span>المبلغ المستلم</span><strong style="color:var(--success)">${formatMoney(p.amount)}</strong></div>
-      <div class="receipt-row"><span>المتبقي من القسط</span><strong style="color:${rem > 0 ? 'var(--danger)' : 'var(--success)'}">${formatMoney(rem)}</strong></div>
-      <div class="receipt-row"><span>التفاصيل</span><span>${escapeHTML(p.note)}</span></div>
+      <div class="doc-amount-box">
+        <span style="font-size:0.84rem; font-weight:700;">المبلغ المستلم</span>
+        <strong style="font-size:1.25rem; color:var(--success);">${formatMoney(p.amount)}</strong>
+      </div>
+      <div class="doc-grid">
+        <div class="doc-field full"><div class="doc-field-label">استلمنا من السيد / الطالب</div><div class="doc-field-val">${escapeHTML(s?.name || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الصف / الكروب</div><div class="doc-field-val">${escapeHTML(cls?.name || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">طريقة الدفع</div><div class="doc-field-val">${escapeHTML(p.paymentMethod || 'نقدي')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المتبقي بذمة الطالب</div><div class="doc-field-val" style="color:${rem > 0 ? 'var(--danger)' : 'var(--success)'}">${formatMoney(rem)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">وذلك عن</div><div class="doc-field-val">${escapeHTML(p.note || 'دفعة قسط دراسي')}</div></div>
+      </div>
+      <div class="doc-signatures">
+        <div>توقيع المستلم (المعهد)<div class="sig-line">الختم والتوقيع</div></div>
+        <div>توقيع الدافع / ولي الأمر<div class="sig-line">الاسم والتوقيع</div></div>
+      </div>
     </div>
     <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
       <button class="btn btn-primary" onclick="window.print()">طباعة الوصل</button>
@@ -909,7 +1447,7 @@ function sendReceiptWhatsApp(paymentId) {
   const cls = state.classes.find((c) => c.id === s?.classId);
   if (!p || !s) return;
   const rem = Math.max(0, (Number(s.totalFee) || 0) - (Number(s.paidAmount) || 0));
-  const msg = `وصل قبض رسمي من ${state.settings.instituteName}\nرقم الوصل: #${p.receiptNo || p.id.slice(-4)}\nالطالب: ${s.name}\nالصف: ${cls?.name || ''}\nالمبلغ المدفوع: ${formatMoney(p.amount)}\nالمتبقي: ${formatMoney(rem)}\nالتاريخ: ${p.date}\nشكراً لكم.`;
+  const msg = `وصل استلام وقبض رسمي - ${state.settings.instituteName}\nرقم الوصل: #${p.receiptNo || p.id.slice(-4)}\nالطالب: ${s.name}\nالصف: ${cls?.name || ''}\nالمبلغ المستلم: ${formatMoney(p.amount)}\nطريقة الدفع: ${p.paymentMethod || 'نقدي'}\nالمتبقي: ${formatMoney(rem)}\nالبيان: ${p.note || ''}\nالتاريخ: ${p.date}\nشكراً لكم.`;
   openWhatsApp(s.guardianPhone, msg);
 }
 
@@ -917,8 +1455,9 @@ function sendFeeWhatsApp(studentId) {
   const s = state.students.find((st) => st.id === studentId);
   if (!s) return;
   const cls = state.classes.find((c) => c.id === s.classId);
-  const rem = Math.max(0, (Number(s.totalFee) || 0) - (Number(s.paidAmount) || 0));
-  const msg = `السلام عليكم ولي أمر الطالب (${s.name}) المحترم.\nنود تذكيركم من ${state.settings.instituteName} بخصوص قسط مادة (${cls?.name || ''}):\n- القسط الكلي: ${formatMoney(s.totalFee)}\n- المدفوع: ${formatMoney(s.paidAmount)}\n- المتبقي: ${formatMoney(rem)}\nشكراً لتعاونكم.`;
+  const inst = getStudentInstallmentInfo(s);
+  const dueLine = inst.nextDueDate ? `\n- القسط الشهري (${inst.months} شهر): ${formatMoney(inst.monthlyAmount)}\n- موعد القسط #${inst.nextInstallmentNo}: ${inst.nextDueDate}` : '';
+  const msg = `السلام عليكم ولي أمر الطالب (${s.name}) المحترم.\nنود تذكيركم من ${state.settings.instituteName} بخصوص قسط مادة (${cls?.name || ''}):\n- القسط الكلي: ${formatMoney(s.totalFee)}\n- المدفوع: ${formatMoney(s.paidAmount)}\n- المتبقي: ${formatMoney(inst.remaining)}${dueLine}\nشكراً لتعاونكم.`;
   openWhatsApp(s.guardianPhone, msg);
 }
 
@@ -939,6 +1478,129 @@ function renderAttendanceView() {
   else renderExamsList();
 }
 
+function getStudentAttTime(dateStr, classId, studentId) {
+  const key = `${dateStr}::${classId}`;
+  return state.attendanceTimes?.[key]?.[studentId] || { checkIn: null, checkOut: null };
+}
+
+function setStudentAttTime(studentId, field, value = null) {
+  const key = `${selectedAttDate}::${selectedAttClassId}`;
+  if (!state.attendance[key]) state.attendance[key] = {};
+  if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+  if (!state.attendanceTimes[key][studentId]) state.attendanceTimes[key][studentId] = { checkIn: null, checkOut: null };
+  const tVal = value !== null ? value : new Date().toTimeString().slice(0, 5);
+  state.attendanceTimes[key][studentId][field] = tVal || null;
+  if (field === 'checkIn' && tVal) {
+    state.attendance[key][studentId] = 'present';
+  }
+  saveState();
+  renderAttendanceDaily();
+  if (value === null) {
+    const s = state.students.find((x) => x.id === studentId);
+    const label = field === 'checkIn' ? 'دخول' : 'خروج';
+    showToast(`تم تسجيل ${label} ${s?.name || ''} الساعة ${formatTime12h(tVal)}`, 'success');
+  }
+}
+
+function processStudentBarcode(code) {
+  const clean = String(code || '').trim().toLowerCase();
+  const s = state.students.find((x) => String(x.barcode || '').toLowerCase() === clean);
+  if (!s) {
+    showToast(`باركود الطالب غير معروف: ${code}`, 'error');
+    return false;
+  }
+  const today = todayISO();
+  const nowTime = new Date().toTimeString().slice(0, 5);
+  const key = `${today}::${s.classId}`;
+  if (!state.attendance[key]) state.attendance[key] = {};
+  if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+  const rec = state.attendanceTimes[key][s.id] || { checkIn: null, checkOut: null };
+
+  let action = 'checkIn';
+  if (rec.checkIn && !rec.checkOut) {
+    rec.checkOut = nowTime;
+    action = 'checkOut';
+  } else {
+    rec.checkIn = nowTime;
+    rec.checkOut = null;
+    action = 'checkIn';
+  }
+  state.attendance[key][s.id] = 'present';
+  state.attendanceTimes[key][s.id] = rec;
+  saveState();
+  selectedAttDate = today;
+  selectedAttClassId = s.classId;
+  renderCurrentView();
+
+  const dur = rec.checkOut ? calcDurationText(rec.checkIn, rec.checkOut) : 'متواجد بالمعهد';
+  showToast(
+    action === 'checkOut'
+      ? `تم تسجيل خروج الطالب ${s.name} الساعة ${formatTime12h(nowTime)}`
+      : `تم تسجيل دخول الطالب ${s.name} الساعة ${formatTime12h(nowTime)}`,
+    'success'
+  );
+
+  openModal(
+    action === 'checkOut' ? 'تم تسجيل خروج الطالب' : 'تم تسجيل دخول الطالب',
+    `
+    <div class="official-doc" style="text-align:center;">
+      <div style="font-size:0.82rem; color:var(--text-muted);">${escapeHTML(state.settings.instituteName)}</div>
+      <h3 style="margin:6px 0;">${escapeHTML(s.name)}</h3>
+      <div class="doc-grid">
+        <div class="doc-field"><div class="doc-field-label">الدخول</div><div class="doc-field-val" style="color:var(--success)">${formatTime12h(rec.checkIn)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الخروج</div><div class="doc-field-val" style="color:var(--danger)">${formatTime12h(rec.checkOut)}</div></div>
+        <div class="doc-field full"><div class="doc-field-label">مدة التواجد بالمعهد</div><div class="doc-field-val">${dur}</div></div>
+      </div>
+    </div>
+    <div style="display:flex; flex-direction:column; gap:8px;">
+      <button class="btn btn-whatsapp btn-block" onclick="sendStudentTimeWhatsApp('${s.id}', '${today}', '${s.classId}')">إرسال تنبيه وقت الدوام لولي الأمر (واتساب)</button>
+      ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="sendStudentTimeWhatsApp('${s.id}', '${today}', '${s.classId}', true)">إرسال تنبيه لإدارة المعهد</button>` : ''}
+    </div>
+    `
+  );
+  return true;
+}
+
+function sendStudentTimeWhatsApp(studentId, dateStr = selectedAttDate, classId = selectedAttClassId, toAdmin = false) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cls = state.classes.find((c) => c.id === classId);
+  const rec = getStudentAttTime(dateStr, classId, studentId);
+  const targetPhone = toAdmin ? state.settings.adminPhone : s.guardianPhone;
+  if (!targetPhone) {
+    showToast(toAdmin ? 'يرجى إضافة رقم إدارة المعهد في الإعدادات' : 'رقم ولي الأمر غير مسجل', 'error');
+    return;
+  }
+  const dur = rec.checkIn && rec.checkOut ? calcDurationText(rec.checkIn, rec.checkOut) : 'متواجد بالمعهد';
+  const greeting = toAdmin
+    ? `تنبيه دوام طالب لإدارة ${state.settings.instituteName}:`
+    : `السلام عليكم ولي أمر الطالب (${s.name}) المحترم.\nتنبيه دوام من ${state.settings.instituteName}:`;
+  const msg = `${greeting}\n- الطالب: ${s.name}\n- الصف: ${cls?.name || ''}\n- التاريخ: ${dateStr}\n- وقت الدخول: ${formatTime12h(rec.checkIn)}\n- وقت الخروج: ${formatTime12h(rec.checkOut)}\n- مدة التواجد: ${dur}\nمع التحية.`;
+  openWhatsApp(targetPhone, msg);
+}
+
+function sendAdminDailyAttendanceAlert() {
+  const phone = state.settings.adminPhone;
+  if (!phone) {
+    showToast('يرجى إدخال رقم واتساب إدارة المعهد في الإعدادات أولاً', 'error');
+    openSettingsModal();
+    return;
+  }
+  const cls = state.classes.find((c) => c.id === selectedAttClassId);
+  const students = state.students.filter((s) => s.classId === selectedAttClassId);
+  const key = `${selectedAttDate}::${selectedAttClassId}`;
+  const dayRec = state.attendance[key] || {};
+  const lines = students.map((s, i) => {
+    const st = dayRec[s.id];
+    const tRec = getStudentAttTime(selectedAttDate, selectedAttClassId, s.id);
+    const stTxt = st === 'present' ? 'حاضر' : st === 'absent' ? 'غائب' : st === 'excused' ? 'مجاز' : 'غير مسجل';
+    const tm = st === 'present' ? ` | دخول: ${formatTime12h(tRec.checkIn)} • خروج: ${formatTime12h(tRec.checkOut)}` : '';
+    return `${i + 1}. ${s.name}: ${stTxt}${tm}`;
+  });
+  const msg = `تقرير دوام الطلاب اليومي - ${state.settings.instituteName}\nالصف: ${cls?.name || ''}\nالتاريخ: ${selectedAttDate}\n\n${lines.join('\n')}`;
+  openWhatsApp(phone, msg);
+}
+
 function renderAttendanceDaily() {
   const container = document.getElementById('att-sub-content');
   if (!selectedAttClassId && state.classes.length) selectedAttClassId = state.classes[0].id;
@@ -951,6 +1613,7 @@ function renderAttendanceDaily() {
   const key = `${selectedAttDate}::${selectedAttClassId}`;
   const dayRecord = state.attendance[key] || {};
   const absentStudents = students.filter((s) => dayRecord[s.id] === 'absent');
+  const presentStudents = students.filter((s) => dayRecord[s.id] === 'present');
 
   container.innerHTML = `
     <div class="toolbar">
@@ -964,30 +1627,43 @@ function renderAttendanceDaily() {
       students.length === 0
         ? '<div class="empty-state">لا يوجد طلاب في هذا الصف بعد.</div>'
         : `
-          <div style="display:flex; justify-content:space-between; align-items:center; margin-bottom:10px;">
-            <span class="item-meta">عدد الطلاب: ${students.length} • الغياب: ${absentStudents.length}</span>
-            <button class="btn btn-sm btn-secondary" onclick="markAllPresent()">تحضير الكل</button>
+          <div style="display:flex; flex-wrap:wrap; justify-content:space-between; align-items:center; gap:6px; margin-bottom:10px;">
+            <span class="item-meta">الطلاب: ${students.length} • حضور: ${presentStudents.length} • غياب: ${absentStudents.length}</span>
+            <div style="display:flex; gap:6px;">
+              <button class="btn btn-sm btn-secondary" onclick="markAllPresent()">تحضير الكل</button>
+              <button class="btn btn-sm btn-whatsapp" onclick="sendAdminDailyAttendanceAlert()">تنبيه الإدارة</button>
+            </div>
           </div>
           ${students
             .map((s) => {
               const st = dayRecord[s.id] || '';
+              const tRec = getStudentAttTime(selectedAttDate, selectedAttClassId, s.id);
               return `
-                <div class="att-row">
-                  <div style="min-width:0">
-                    <div class="item-title" style="font-size:0.9rem">${escapeHTML(s.name)}</div>
-                    <div class="item-meta">${escapeHTML(s.guardianPhone)}</div>
-                  </div>
-                  <div style="display:flex; align-items:center; gap:6px;">
-                    <div class="att-controls">
-                      <button class="att-btn present ${st === 'present' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'present')">حاضر</button>
-                      <button class="att-btn absent ${st === 'absent' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'absent')">غائب</button>
-                      <button class="att-btn excused ${st === 'excused' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'excused')">مجاز</button>
+                <div class="att-card">
+                  <div class="att-card-top">
+                    <div style="min-width:0">
+                      <div class="item-title" style="font-size:0.9rem">${escapeHTML(s.name)}</div>
+                      <div class="item-meta">${escapeHTML(s.guardianPhone)}</div>
                     </div>
-                    ${
-                      st === 'absent'
-                        ? `<button class="btn btn-sm btn-whatsapp" title="تبليغ ولي الأمر" onclick="sendAbsenceWhatsApp('${s.id}')">واتساب</button>`
-                        : ''
-                    }
+                    <div style="display:flex; align-items:center; gap:6px;">
+                      <div class="att-controls">
+                        <button class="att-btn present ${st === 'present' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'present')">حاضر</button>
+                        <button class="att-btn absent ${st === 'absent' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'absent')">غائب</button>
+                        <button class="att-btn excused ${st === 'excused' ? 'active' : ''}" onclick="setStudentAtt('${s.id}', 'excused')">مجاز</button>
+                      </div>
+                      ${
+                        st === 'absent'
+                          ? `<button class="btn btn-sm btn-whatsapp" title="تبليغ ولي الأمر" onclick="sendAbsenceWhatsApp('${s.id}')">غياب</button>`
+                          : ''
+                      }
+                    </div>
+                  </div>
+                  <div class="att-times-bar">
+                    <span class="time-chip in">دخول: ${formatTime12h(tRec.checkIn)}</span>
+                    <span class="time-chip out">خروج: ${formatTime12h(tRec.checkOut)}</span>
+                    <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkIn')">دخول الآن</button>
+                    <button class="btn btn-sm btn-amber" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkOut')">خروج الآن</button>
+                    <button class="btn btn-sm btn-whatsapp" style="padding:4px 8px; font-size:0.72rem;" onclick="sendStudentTimeWhatsApp('${s.id}')">واتساب الوقت</button>
                   </div>
                 </div>
               `;
@@ -1002,6 +1678,12 @@ function setStudentAtt(studentId, status) {
   const key = `${selectedAttDate}::${selectedAttClassId}`;
   if (!state.attendance[key]) state.attendance[key] = {};
   state.attendance[key][studentId] = status;
+  if (status === 'present') {
+    if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+    if (!state.attendanceTimes[key][studentId]?.checkIn) {
+      state.attendanceTimes[key][studentId] = { checkIn: new Date().toTimeString().slice(0, 5), checkOut: null };
+    }
+  }
   saveState();
   renderAttendanceDaily();
 }
@@ -1009,13 +1691,18 @@ function setStudentAtt(studentId, status) {
 function markAllPresent() {
   const key = `${selectedAttDate}::${selectedAttClassId}`;
   if (!state.attendance[key]) state.attendance[key] = {};
+  if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+  const nowTime = new Date().toTimeString().slice(0, 5);
   state.students
     .filter((s) => s.classId === selectedAttClassId)
     .forEach((s) => {
       state.attendance[key][s.id] = 'present';
+      if (!state.attendanceTimes[key][s.id]?.checkIn) {
+        state.attendanceTimes[key][s.id] = { checkIn: nowTime, checkOut: null };
+      }
     });
   saveState();
-  showToast('تم تحضير جميع طلاب الصف', 'success');
+  showToast('تم تحضير جميع طلاب الصف مع وقت الدخول', 'success');
   renderAttendanceDaily();
 }
 
@@ -1208,18 +1895,32 @@ function deleteExam(examId) {
 }
 
 /* ==========================================================================
-   4. STAFF, BARCODE ATTENDANCE & SALARIES VIEW
+   4. STAFF, PHOTO BARCODE CARDS, SHIFT HOURS & SALARIES VIEW
    ========================================================================== */
+function sendTeacherDailyWhatsApp(logId) {
+  const log = state.staffLogs.find((l) => l.id === logId);
+  if (!log) return;
+  const t = state.teachers.find((x) => x.id === log.teacherId);
+  if (!t) return;
+  const m = calcShiftMetrics(log.checkIn, log.checkOut);
+  const studentsCount = log.studentsCount !== undefined ? log.studentsCount : getTeacherDailyStudents(t.id, log.date);
+  const st = calculateTeacherStats(t, log.date);
+  const dailyPay = log.dailyEarning !== undefined ? log.dailyEarning : st.dailyEstimatedPay;
+  const lateNote = m.lateMinutes > 0 ? `\n- التأخير عن بدء الدوام: ${formatMinutesText(m.lateMinutes)}` : '';
+  const msg = `تقرير دوام يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${log.date}\n- وقت الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}\n- وقت الدخول: ${formatTime12h(log.checkIn)}\n- وقت الخروج: ${formatTime12h(log.checkOut)}\n- مدة التواجد: ${calcDurationText(log.checkIn, log.checkOut)}${lateNote}\n- عدد الطلاب المأخوذين يومياً: ${studentsCount} طالب\n- التقدير اليومي من الراتب: ${formatMoney(dailyPay)}\nشكراً لجهودكم!`;
+  openWhatsApp(t.phone, msg);
+}
+
 function renderStaffView() {
   const el = document.getElementById('view-staff');
   el.innerHTML = `
     <div class="card" style="background:var(--primary-soft); border-color:transparent;">
       <div style="margin-bottom:10px;">
-        <div class="item-title" style="color:var(--primary-text)">تسجيل دخول / خروج المدرس بالباركود</div>
-        <div class="item-meta" style="color:var(--primary-text)">يمسح المدرس باركود المعهد بهاتفه عند الدخول والخروج</div>
+        <div class="item-title" style="color:var(--primary-text)">تسجيل دخول / خروج الكادر والطلبة بالباركود</div>
+        <div class="item-meta" style="color:var(--primary-text)">أوقات الدوام: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)} • إشعار واتساب تلقائي بعد الخروج</div>
       </div>
       <div style="display:flex; flex-wrap:wrap; gap:8px;">
-        <button class="btn btn-primary" style="flex:1;" onclick="openQrScannerModal()">مسح الباركود (المدرس)</button>
+        <button class="btn btn-primary" style="flex:1;" onclick="openQrScannerModal()">مسح الباركود</button>
         <button class="btn btn-secondary" style="flex:1;" onclick="openInstituteQrCard()">باركود المعهد للطباعة</button>
       </div>
     </div>
@@ -1253,29 +1954,39 @@ function renderStaffAttendanceLog() {
             .map((log) => {
               const t = state.teachers.find((x) => x.id === log.teacherId);
               const isIn = !log.checkOut;
+              const m = calcShiftMetrics(log.checkIn, log.checkOut);
               const dur = calcDurationText(log.checkIn, log.checkOut);
+              const sc = log.studentsCount !== undefined ? log.studentsCount : (t ? getTeacherDailyStudents(t.id, log.date) : 0);
               return `
                 <div class="item-card">
                   <div class="item-top">
-                    <div>
-                      <h3 class="item-title">${escapeHTML(t?.name || 'أستاذ')}</h3>
-                      <div class="item-meta">${escapeHTML(t?.subject || '')} • كود: ${escapeHTML(t?.barcode || '')}</div>
+                    <div style="display:flex; align-items:center; gap:10px;">
+                      ${getAvatarHtml(t?.photo, t?.name)}
+                      <div>
+                        <h3 class="item-title">${escapeHTML(t?.name || 'أستاذ')}</h3>
+                        <div class="item-meta">${escapeHTML(t?.subject || '')} • كود: ${escapeHTML(t?.barcode || '')}</div>
+                      </div>
                     </div>
                     <span class="badge ${isIn ? 'badge-success' : 'badge-muted'}">${isIn ? 'متواجد الآن' : 'انصرف'}</span>
                   </div>
                   <div class="item-stats">
                     <div>
                       <div class="mini-stat-label">الدخول</div>
-                      <div class="mini-stat-val" style="color:var(--success)">${log.checkIn || '-'}</div>
+                      <div class="mini-stat-val" style="color:var(--success)">${formatTime12h(log.checkIn)}</div>
                     </div>
                     <div>
                       <div class="mini-stat-label">الخروج</div>
-                      <div class="mini-stat-val" style="color:var(--danger)">${log.checkOut || '-'}</div>
+                      <div class="mini-stat-val" style="color:var(--danger)">${formatTime12h(log.checkOut)}</div>
                     </div>
                     <div>
-                      <div class="mini-stat-label">مدة التواجد</div>
-                      <div class="mini-stat-val">${dur}</div>
+                      <div class="mini-stat-label">المدة / الطلاب</div>
+                      <div class="mini-stat-val">${dur} • ${sc} طالب</div>
                     </div>
+                  </div>
+                  ${m.lateMinutes > 0 ? `<div class="item-meta" style="color:var(--danger); font-weight:700; margin-bottom:6px;">⏱ متأخر عن ${formatTime12h(state.settings.shiftStart)} بـ ${formatMinutesText(m.lateMinutes)}</div>` : ''}
+                  <div class="item-actions">
+                    ${isIn && t ? `<button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل خروج الآن</button>` : ''}
+                    <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">ملخص واتساب للمدرس</button>
                   </div>
                 </div>
               `;
@@ -1285,17 +1996,24 @@ function renderStaffAttendanceLog() {
   `;
 }
 
+function getSalaryModeLabel(t) {
+  if (t.salaryMode === 'per_student') return `${formatMoney(t.salaryValue)} لكل طالب`;
+  if (t.salaryMode === 'hourly') return `${formatMoney(t.salaryValue)} لكل ساعة دوام`;
+  if (t.salaryMode === 'daily_students_percent') return `نسبة ${t.salaryValue}% من حضور الطلاب اليومي`;
+  return `نسبة ${t.salaryValue}% من أقساط طلابه`;
+}
+
 function renderStaffSalaries() {
   const container = document.getElementById('staff-sub-content');
   const fin = getAllFinanceSummary();
 
   container.innerHTML = `
     <div class="card-hero" style="padding:14px 16px;">
-      <div class="hero-label">إجمالي رواتب الكادر المستحقة</div>
+      <div class="hero-label">إجمالي رواتب الكادر المستحقة • الدوام ${formatTime12h(state.settings.shiftStart)}-${formatTime12h(state.settings.shiftEnd)}</div>
       <div class="hero-value" style="margin-bottom:6px">${formatMoney(fin.totalSalaries)}</div>
       <div class="hero-row">
         <div>
-          <div class="hero-mini-label">المصروف / السلف المسلمة</div>
+          <div class="hero-mini-label">المدفوع / السلف المسلمة</div>
           <div class="hero-mini-val">${formatMoney(fin.totalSalariesPaidOut)}</div>
         </div>
         <div>
@@ -1306,37 +2024,44 @@ function renderStaffSalaries() {
     </div>
 
     <div class="section-header">
-      <h2 class="section-title">تفصيل راتب كل أستاذ</h2>
+      <h2 class="section-title">تفصيل راتب وساعات كل أستاذ</h2>
     </div>
     ${state.teachers
       .map((t) => {
         const st = calculateTeacherStats(t);
-        const ruleText = t.salaryMode === 'percent' ? `نسبة ${t.salaryValue}% من أقساط طلابه` : `${formatMoney(t.salaryValue)} لكل طالب`;
+        const ruleText = getSalaryModeLabel(t);
         return `
           <div class="item-card">
             <div class="item-top">
-              <div>
-                <h3 class="item-title">${escapeHTML(t.name)}</h3>
-                <div class="item-meta">${escapeHTML(t.subject)} • ${st.classCount} صف (${st.studentCount} طالب) • ${ruleText}</div>
+              <div style="display:flex; align-items:center; gap:10px;">
+                ${getAvatarHtml(t.photo, t.name)}
+                <div>
+                  <h3 class="item-title">${escapeHTML(t.name)}</h3>
+                  <div class="item-meta">${escapeHTML(t.subject)} • ${ruleText}</div>
+                </div>
               </div>
-              <span class="badge badge-teal">المستحق: ${formatMoney(st.salary)}</span>
+              <span class="badge badge-teal">${formatMoney(st.salary)}</span>
             </div>
             <div class="item-stats">
               <div>
-                <div class="mini-stat-label">المستحق</div>
-                <div class="mini-stat-val">${formatMoney(st.salary)}</div>
+                <div class="mini-stat-label">طلاب اليوم / الكل</div>
+                <div class="mini-stat-val">${st.dailyStudentCount} / ${st.studentCount}</div>
               </div>
               <div>
-                <div class="mini-stat-label">المستلم / سلف</div>
-                <div class="mini-stat-val" style="color:var(--success)">${formatMoney(st.paidOut)}</div>
+                <div class="mini-stat-label">ساعات الشهر</div>
+                <div class="mini-stat-val">${formatMinutesText(st.workedMinutesMonth)}</div>
               </div>
               <div>
                 <div class="mini-stat-label">المتبقي له</div>
                 <div class="mini-stat-val" style="color:var(--accent)">${formatMoney(st.remainingSalary)}</div>
               </div>
             </div>
+            <div class="item-meta" style="margin-bottom:8px;">
+              حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong> • أيام الدوام: <strong>${st.daysWorkedMonth}</strong> • تقدير اليوم: <strong>${formatMoney(st.dailyEstimatedPay)}</strong>
+            </div>
             <div class="item-actions">
-              <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب / سلفة</button>
+              <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب / وصل صرف</button>
+              <button class="btn btn-sm btn-secondary" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>
             </div>
           </div>
         `;
@@ -1370,10 +2095,18 @@ function openTeacherPayoutModal(teacherId) {
         </div>
       </div>
       <div class="form-group">
+        <label class="form-label">طريقة الدفع</label>
+        <select name="paymentMethod" class="select">
+          <option value="نقدي">نقدي</option>
+          <option value="زين كاش">زين كاش</option>
+          <option value="تحويل مصرفي">تحويل مصرفي</option>
+        </select>
+      </div>
+      <div class="form-group">
         <label class="form-label">ملاحظة</label>
         <input name="note" class="input" placeholder="مثال: دفعة راتب شهر كانون الأول" />
       </div>
-      <button type="submit" class="btn btn-primary btn-block">تأكيد التسليم</button>
+      <button type="submit" class="btn btn-primary btn-block">تأكيد التسليم وإصدار وصل صرف</button>
     </form>
   `
   );
@@ -1384,18 +2117,62 @@ function saveTeacherPayoutForm(e, teacherId) {
   const fd = new FormData(e.target);
   const amount = Number(fd.get('amount')) || 0;
   if (amount <= 0) return;
-  state.teacherPayouts.unshift({
+  const payout = {
     id: uid('tp'),
+    voucherNo: String(3001 + (state.teacherPayouts || []).length),
     teacherId,
     type: fd.get('type'),
+    paymentMethod: fd.get('paymentMethod') || 'نقدي',
     amount,
     date: todayISO(),
+    time: new Date().toTimeString().slice(0, 5),
     note: fd.get('note').trim()
-  });
+  };
+  state.teacherPayouts.unshift(payout);
   saveState();
-  closeModal();
-  showToast(`تم تسجيل ${fd.get('type')} بمبلغ ${formatMoney(amount)}`, 'success');
+  showToast(`تم تسجيل ${payout.type} بمبلغ ${formatMoney(amount)}`, 'success');
   renderStaffSalaries();
+  openTeacherPayoutVoucherModal(payout.id);
+}
+
+function openTeacherPayoutVoucherModal(payoutId) {
+  const p = (state.teacherPayouts || []).find((x) => x.id === payoutId);
+  if (!p) return;
+  const t = state.teachers.find((x) => x.id === p.teacherId);
+  openModal(
+    'سند صرف / وصل استلام راتب',
+    `
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.98rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">رقم السند: #${escapeHTML(p.voucherNo || p.id.slice(-4))} • ${escapeHTML(p.date)} ${p.time ? `(${formatTime12h(p.time)})` : ''}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge payout">وصل ${escapeHTML(p.type)}</span>
+      </div>
+      <div class="doc-amount-box payout">
+        <span style="font-size:0.84rem; font-weight:700;">المبلغ المدفوع</span>
+        <strong style="font-size:1.25rem; color:var(--danger);">${formatMoney(p.amount)}</strong>
+      </div>
+      <div class="doc-grid">
+        <div class="doc-field full"><div class="doc-field-label">صُرف إلى الأستاذ</div><div class="doc-field-val">${escapeHTML(t?.name || '-')} (${escapeHTML(t?.subject || '')})</div></div>
+        <div class="doc-field"><div class="doc-field-label">طريقة الدفع</div><div class="doc-field-val">${escapeHTML(p.paymentMethod || 'نقدي')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">البيان</div><div class="doc-field-val">${escapeHTML(p.note || p.type)}</div></div>
+      </div>
+      <div class="doc-signatures">
+        <div>توقيع المستلم (الأستاذ)<div class="sig-line">الاسم والتوقيع</div></div>
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button class="btn btn-primary" onclick="window.print()">طباعة السند</button>
+      <button class="btn btn-whatsapp" onclick="openWhatsApp('${escapeHTML(t?.phone || '')}', 'تم صرف ${escapeHTML(p.type)} بمبلغ ${formatMoney(p.amount)} من ${escapeHTML(state.settings.instituteName)} بتاريخ ${p.date}. رقم السند: #${escapeHTML(p.voucherNo || '-')}')">إشعار واتساب</button>
+    </div>
+    `
+  );
 }
 
 function renderTeachersList() {
@@ -1403,7 +2180,7 @@ function renderTeachersList() {
   const header = `
     <div class="section-header">
       <h2 class="section-title">الكادر التدريسي</h2>
-      <button class="btn btn-sm btn-primary" onclick="openTeacherModal()">+ أستاذ جديد</button>
+      <button class="btn btn-sm btn-primary" onclick="openTeacherModal()">+ استمارة كادر</button>
     </div>
   `;
 
@@ -1418,15 +2195,19 @@ function renderTeachersList() {
       return `
         <div class="item-card">
           <div class="item-top">
-            <div>
-              <h3 class="item-title">${escapeHTML(t.name)}</h3>
-              <div class="item-meta">${escapeHTML(t.subject)} • ${escapeHTML(t.phone)} • كود: <strong>${escapeHTML(t.barcode)}</strong></div>
+            <div style="display:flex; align-items:center; gap:10px;">
+              ${getAvatarHtml(t.photo, t.name)}
+              <div>
+                <h3 class="item-title">${escapeHTML(t.name)}</h3>
+                <div class="item-meta">${escapeHTML(t.subject)} • ${escapeHTML(t.phone)} • كود: <strong>${escapeHTML(t.barcode)}</strong></div>
+              </div>
             </div>
-            <span class="badge badge-teal">${st.studentCount} طالب</span>
+            <span class="badge badge-teal">اليوم: ${st.dailyStudentCount} / ${st.studentCount}</span>
           </div>
           <div class="item-actions">
-            <button class="btn btn-sm btn-primary" onclick="openTeacherQrCard('${t.id}')">بطاقة الباركود</button>
-            <button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل دخول/خروج</button>
+            <button class="btn btn-sm btn-primary" onclick="openTeacherQrCard('${t.id}')">هوية وباركود</button>
+            <button class="btn btn-sm btn-secondary" onclick="openTeacherRegistrationForm('${t.id}')">الاستمارة</button>
+            <button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">دخول/خروج</button>
             <button class="btn btn-sm btn-secondary" onclick="openTeacherModal('${t.id}')">تعديل</button>
             <button class="btn btn-sm btn-danger" onclick="deleteTeacher('${t.id}')">حذف</button>
           </div>
@@ -1438,16 +2219,48 @@ function renderTeachersList() {
   container.innerHTML = header + cards;
 }
 
+let tempTeacherPhotoData = null;
+
+async function handleTeacherPhotoInput(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const dataUrl = await compressImageToDataUrl(file, 260, 0.82);
+    tempTeacherPhotoData = dataUrl;
+    const prev = document.getElementById('teacher-photo-preview');
+    if (prev) prev.innerHTML = `<img src="${dataUrl}" alt="صورة المدرس" />`;
+    showToast('تم تحميل صورة المدرس', 'success');
+  } catch {
+    showToast('تعذر قراءة الصورة، اختر ملف صورة صالح', 'error');
+  }
+}
+
 function openTeacherModal(teacherId = null) {
   const t = teacherId ? state.teachers.find((x) => x.id === teacherId) : null;
+  tempTeacherPhotoData = t?.photo || '';
   const autoCode = `TCH-${Math.floor(1000 + Math.random() * 9000)}`;
 
   openModal(
-    t ? 'تعديل بيانات الأستاذ' : 'إضافة أستاذ جديد',
+    t ? 'تعديل استمارة المدرس' : 'استمارة تسجيل كادر تدريسي',
     `
     <form onsubmit="saveTeacherForm(event, '${teacherId || ''}')">
       <div class="form-group">
-        <label class="form-label">اسم الأستاذ</label>
+        <label class="form-label">صورة المدرس (تظهر على بطاقة الباركود والاستمارة)</label>
+        <div class="logo-upload-row">
+          <div id="teacher-photo-preview" class="logo-upload-preview" style="border-radius:50%;">
+            ${t?.photo ? `<img src="${t.photo}" alt="صورة المدرس" />` : `<span style="font-size:1.3rem;">👤</span>`}
+          </div>
+          <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
+            <label class="btn btn-sm btn-secondary" style="cursor:pointer;">
+              رفع صورة المدرس
+              <input type="file" accept="image/*" hidden onchange="handleTeacherPhotoInput(event)" />
+            </label>
+            ${t?.photo ? `<button type="button" class="btn btn-sm btn-danger" onclick="tempTeacherPhotoData=''; document.getElementById('teacher-photo-preview').innerHTML='👤';">إزالة الصورة</button>` : ''}
+          </div>
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">اسم الأستاذ الثلاثي</label>
         <input required name="name" class="input" placeholder="مثال: أ. مصطفى البياتي" value="${escapeHTML(t?.name || '')}" />
       </div>
       <div class="form-row">
@@ -1456,16 +2269,32 @@ function openTeacherModal(teacherId = null) {
           <input required name="subject" class="input" placeholder="الرياضيات" value="${escapeHTML(t?.subject || '')}" />
         </div>
         <div class="form-group">
-          <label class="form-label">رقم الهاتف</label>
-          <input name="phone" class="input" placeholder="0770xxxxxxx" value="${escapeHTML(t?.phone || '')}" />
+          <label class="form-label">رقم الهاتف (واتساب)</label>
+          <input required name="phone" class="input" placeholder="0770xxxxxxx" value="${escapeHTML(t?.phone || '')}" />
         </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">المؤهل العلمي / الخبرة</label>
+          <input name="qualification" class="input" placeholder="مثال: بكالوريوس / ماجستير" value="${escapeHTML(t?.qualification || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">تاريخ المباشرة</label>
+          <input type="date" name="hireDate" class="input" value="${escapeHTML(t?.hireDate || todayISO())}" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">العنوان</label>
+        <input name="address" class="input" placeholder="المنطقة / الحي" value="${escapeHTML(t?.address || '')}" />
       </div>
       <div class="form-row">
         <div class="form-group">
           <label class="form-label">طريقة حساب الراتب</label>
           <select name="salaryMode" class="select">
-            <option value="percent" ${t?.salaryMode !== 'per_student' ? 'selected' : ''}>نسبة مئوية % من الأقساط</option>
+            <option value="percent" ${(!t?.salaryMode || t?.salaryMode === 'percent') ? 'selected' : ''}>نسبة % من الأقساط</option>
             <option value="per_student" ${t?.salaryMode === 'per_student' ? 'selected' : ''}>مبلغ ثابت لكل طالب</option>
+            <option value="hourly" ${t?.salaryMode === 'hourly' ? 'selected' : ''}>حسب ساعات الدوام اليومية (د.ع/ساعة)</option>
+            <option value="daily_students_percent" ${t?.salaryMode === 'daily_students_percent' ? 'selected' : ''}>نسبة % من عدد الطلاب اليومي</option>
           </select>
         </div>
         <div class="form-group">
@@ -1477,7 +2306,11 @@ function openTeacherModal(teacherId = null) {
         <label class="form-label">كود الباركود الخاص بالأستاذ</label>
         <input required name="barcode" class="input" value="${escapeHTML(t?.barcode || autoCode)}" />
       </div>
-      <button type="submit" class="btn btn-primary btn-block">${t ? 'حفظ التعديلات' : 'إضافة الأستاذ'}</button>
+      <div class="form-group">
+        <label class="form-label">ملاحظات</label>
+        <input name="notes" class="input" placeholder="اختياري..." value="${escapeHTML(t?.notes || '')}" />
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">${t ? 'حفظ التعديلات' : 'حفظ وفتح استمارة المدرس'}</button>
     </form>
   `
   );
@@ -1486,27 +2319,91 @@ function openTeacherModal(teacherId = null) {
 function saveTeacherForm(e, teacherId) {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const existing = teacherId ? state.teachers.find((x) => x.id === teacherId) : null;
   const data = {
+    ...(existing || {}),
     id: teacherId || uid('t'),
     name: fd.get('name').trim(),
     subject: fd.get('subject').trim(),
     phone: fd.get('phone').trim(),
+    qualification: fd.get('qualification').trim(),
+    hireDate: fd.get('hireDate'),
+    address: fd.get('address').trim(),
     salaryMode: fd.get('salaryMode'),
     salaryValue: Number(fd.get('salaryValue')) || 0,
-    barcode: fd.get('barcode').trim()
+    barcode: fd.get('barcode').trim(),
+    photo: tempTeacherPhotoData !== null ? tempTeacherPhotoData : (existing?.photo || ''),
+    notes: fd.get('notes').trim()
   };
 
   if (teacherId) {
     const idx = state.teachers.findIndex((x) => x.id === teacherId);
     if (idx !== -1) state.teachers[idx] = data;
     showToast('تم تحديث بيانات الأستاذ', 'success');
+    saveState();
+    closeModal();
+    renderCurrentView();
   } else {
     state.teachers.push(data);
-    showToast('تم إضافة الأستاذ بنجاح', 'success');
+    showToast('تم تسجيل الأستاذ بنجاح', 'success');
+    saveState();
+    renderCurrentView();
+    openTeacherRegistrationForm(data.id);
   }
-  saveState();
-  closeModal();
-  renderCurrentView();
+}
+
+function openTeacherRegistrationForm(teacherId) {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const qrPayload = buildDeepLinkUrl('checkin', t.barcode);
+  const qrHtml = createQrSvgHtml(qrPayload);
+
+  openModal(
+    'استمارة تسجيل كادر تدريسي',
+    `
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.98rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">السنة الدراسية: ${escapeHTML(state.settings.academicYearName || '')}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">استمارة كادر تدريسي</span>
+      </div>
+      <div style="display:flex; align-items:center; gap:12px; margin-bottom:10px;">
+        ${getAvatarHtml(t.photo, t.name, 'id-card-photo')}
+        <div>
+          <div style="font-size:1.05rem; font-weight:800;">${escapeHTML(t.name)}</div>
+          <div style="font-size:0.84rem; color:var(--primary); font-weight:700;">${escapeHTML(t.subject)}</div>
+          <div style="font-size:0.74rem; color:var(--text-muted);">كود الدوام: <strong style="font-family:monospace;">${escapeHTML(t.barcode)}</strong></div>
+        </div>
+      </div>
+      <div class="doc-grid">
+        <div class="doc-field"><div class="doc-field-label">رقم الهاتف</div><div class="doc-field-val">${escapeHTML(t.phone || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">تاريخ المباشرة</div><div class="doc-field-val">${escapeHTML(t.hireDate || todayISO())}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المؤهل العلمي</div><div class="doc-field-val">${escapeHTML(t.qualification || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">العنوان</div><div class="doc-field-val">${escapeHTML(t.address || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">أوقات الدوام الرسمي</div><div class="doc-field-val">${formatTime12h(state.settings.shiftStart)} – ${formatTime12h(state.settings.shiftEnd)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">نظام الراتب</div><div class="doc-field-val">${escapeHTML(getSalaryModeLabel(t))}</div></div>
+        ${t.notes ? `<div class="doc-field full"><div class="doc-field-label">ملاحظات</div><div class="doc-field-val">${escapeHTML(t.notes)}</div></div>` : ''}
+      </div>
+      <div style="display:flex; align-items:center; justify-content:space-between; gap:10px; border:1px dashed var(--border); border-radius:10px; padding:8px 12px;">
+        <div style="font-size:0.74rem; color:var(--text-muted);">امسح هذا الباركود لتسجيل الدخول والخروج اليومي وتلقّي تقرير واتساب تلقائياً.</div>
+        <div style="width:74px; flex-shrink:0;" class="qr-mini">${qrHtml}</div>
+      </div>
+      <div class="doc-signatures">
+        <div>توقيع المدرس<div class="sig-line">الاسم والتوقيع</div></div>
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+      </div>
+    </div>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button class="btn btn-primary" onclick="window.print()">طباعة الاستمارة</button>
+      <button class="btn btn-secondary" onclick="openTeacherQrCard('${t.id}')">فتح بطاقة الهوية</button>
+    </div>
+  `
+  );
 }
 
 function deleteTeacher(teacherId) {
@@ -1531,16 +2428,25 @@ const INSTITUTE_QR_CODE = 'INSTITUTE-CHECKIN';
 const SELF_TEACHER_KEY = 'institute_self_teacher_id';
 
 function openInstituteQrCard() {
-  const qrHtml = createQrSvgHtml(INSTITUTE_QR_CODE);
+  const qrPayload = buildDeepLinkUrl('checkin', INSTITUTE_QR_CODE);
+  const qrHtml = createQrSvgHtml(qrPayload);
   openModal(
     'باركود المعهد (لمسح المدرس)',
     `
-    <div id="printable-qr-card" class="qr-card-preview">
-      <div style="font-size:0.85rem; color:var(--text-muted);">${escapeHTML(state.settings.instituteName)}</div>
-      <h3 style="margin:6px 0 4px; font-size:1.15rem; color:var(--primary);">باركود تسجيل حضور وانصراف الكادر</h3>
-      <div class="item-meta">على المدرس فتح التطبيق بهاتفه ومسح هذا الباركود عند الدخول والخروج</div>
-      <div class="qr-box">${qrHtml}</div>
-      <div style="font-family:monospace; font-weight:800; font-size:0.95rem;">${INSTITUTE_QR_CODE}</div>
+    <div class="id-card-preview">
+      <div class="id-card-banner" style="padding-bottom:14px;">
+        <div class="id-card-logo">${getInstituteLogoHtml(24)}</div>
+        <div style="text-align:right;">
+          <div style="font-weight:800; font-size:0.95rem;">${escapeHTML(state.settings.instituteName)}</div>
+          <div style="font-size:0.72rem; opacity:0.9;">باركود تسجيل حضور وانصراف الكادر</div>
+        </div>
+      </div>
+      <div class="id-card-body">
+        <div class="id-card-shift">الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}</div>
+        <div class="qr-box">${qrHtml}</div>
+        <div style="font-family:monospace; font-weight:800; font-size:0.95rem;">${INSTITUTE_QR_CODE}</div>
+        <div class="item-meta" style="margin-top:6px;">يمكن مسحه بكاميرا الهاتف مباشرة (يفتح رابط التسجيل التلقائي عند استضافة التطبيق) أو من داخل التطبيق</div>
+      </div>
     </div>
     <button class="btn btn-primary btn-block no-print" onclick="window.print()">طباعة ملصق الباركود</button>
   `
@@ -1550,25 +2456,49 @@ function openInstituteQrCard() {
 function openTeacherQrCard(teacherId) {
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
-  const qrHtml = createQrSvgHtml(t.barcode);
+  const qrPayload = buildDeepLinkUrl('checkin', t.barcode);
+  const qrHtml = createQrSvgHtml(qrPayload);
 
   openModal(
-    'بطاقة باركود الأستاذ',
+    'هوية وباركود الأستاذ',
     `
-    <div id="printable-qr-card" class="qr-card-preview">
-      <div style="font-size:0.8rem; color:var(--text-muted);">${escapeHTML(state.settings.instituteName)}</div>
-      <h3 style="margin:4px 0; font-size:1.15rem;">${escapeHTML(t.name)}</h3>
-      <div style="font-size:0.85rem; color:var(--primary); font-weight:700;">${escapeHTML(t.subject)}</div>
-      <div class="qr-box">${qrHtml}</div>
-      <div style="font-family:monospace; font-weight:800; font-size:0.95rem;">${escapeHTML(t.barcode)}</div>
+    <div class="id-card-preview">
+      <div class="id-card-banner">
+        <div class="id-card-logo">${getInstituteLogoHtml(22)}</div>
+        <div style="text-align:right;">
+          <div style="font-weight:800; font-size:0.9rem;">${escapeHTML(state.settings.instituteName)}</div>
+          <div style="font-size:0.7rem; opacity:0.9;">هوية كادر تدريسي • ${escapeHTML(state.settings.academicYearName || '')}</div>
+        </div>
+      </div>
+      <div class="id-card-photo-wrap">
+        ${getAvatarHtml(t.photo, t.name, 'id-card-photo')}
+      </div>
+      <div class="id-card-body">
+        <h3 style="margin:6px 0 2px; font-size:1.15rem;">${escapeHTML(t.name)}</h3>
+        <div style="font-size:0.86rem; color:var(--primary); font-weight:700;">${escapeHTML(t.subject)}</div>
+        <div class="id-card-shift">الدوام: ${formatTime12h(state.settings.shiftStart)} - ${formatTime12h(state.settings.shiftEnd)}</div>
+        <div class="qr-box">${qrHtml}</div>
+        <div style="font-family:monospace; font-weight:800; font-size:0.95rem;">${escapeHTML(t.barcode)}</div>
+        <div class="item-meta" style="margin-top:6px;">امسح الباركود بكاميرا الهاتف لتسجيل الدخول/الخروج مباشرة</div>
+      </div>
     </div>
-    <button class="btn btn-primary btn-block no-print" onclick="window.print()">طباعة البطاقة</button>
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button class="btn btn-primary" onclick="window.print()">طباعة الهوية</button>
+      <button class="btn btn-secondary" onclick="openTeacherRegistrationForm('${t.id}')">استمارة المدرس</button>
+    </div>
+    <div class="item-meta no-print" style="margin-top:8px; text-align:center;">
+      ملاحظة: يفتح الباركود رابط التسجيل السريع على الجهاز الذي يتم المسح منه، ولمزامنة الأجهزة المختلفة عن بُعد يُنصح بربط قاعدة بيانات سحابية.
+    </div>
   `
   );
 }
 
-function processTeacherBarcode(code, selectedTeacherBarcode = null) {
-  const cleanCode = String(code || '').trim();
+function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
+  const parsed = extractBarcodePayload(rawCode);
+  if (parsed.type === 'student') {
+    return processStudentBarcode(parsed.code);
+  }
+  const cleanCode = parsed.code;
   let teacher = null;
 
   if (cleanCode.toUpperCase() === INSTITUTE_QR_CODE) {
@@ -1597,20 +2527,58 @@ function processTeacherBarcode(code, selectedTeacherBarcode = null) {
 
   if (openLog) {
     openLog.checkOut = nowTime;
-    showToast(`تم تسجيل خروج ${teacher.name} الساعة ${nowTime}`, 'success');
+    const m = calcShiftMetrics(openLog.checkIn, openLog.checkOut);
+    const studentsCount = getTeacherDailyStudents(teacher.id, today);
+    openLog.workedMinutes = m.workedMinutes;
+    openLog.lateMinutes = m.lateMinutes;
+    openLog.studentsCount = studentsCount;
+    const stAfter = calculateTeacherStats(teacher, today);
+    openLog.dailyEarning = stAfter.dailyEstimatedPay;
+
+    saveState();
+    renderCurrentView();
+    showToast(`تم تسجيل خروج ${teacher.name} الساعة ${formatTime12h(nowTime)} • الطلاب: ${studentsCount}`, 'success');
+
+    const mText = formatMinutesText(m.workedMinutes);
+    openModal(
+      'ملخص الخروج وإشعار الواتساب',
+      `
+      <div class="official-doc" style="text-align:center;">
+        <div style="display:flex; justify-content:center; margin-bottom:6px;">${getAvatarHtml(teacher.photo, teacher.name, 'id-card-photo')}</div>
+        <h3 style="margin:4px 0;">${escapeHTML(teacher.name)}</h3>
+        <div class="item-meta">${escapeHTML(teacher.subject)} • ${today}</div>
+        <div class="doc-grid" style="margin-top:10px;">
+          <div class="doc-field"><div class="doc-field-label">الدخول</div><div class="doc-field-val" style="color:var(--success)">${formatTime12h(openLog.checkIn)}</div></div>
+          <div class="doc-field"><div class="doc-field-label">الخروج</div><div class="doc-field-val" style="color:var(--danger)">${formatTime12h(openLog.checkOut)}</div></div>
+          <div class="doc-field"><div class="doc-field-label">مدة التواجد</div><div class="doc-field-val">${mText}</div></div>
+          <div class="doc-field"><div class="doc-field-label">طلاب اليوم</div><div class="doc-field-val">${studentsCount} طالب</div></div>
+          <div class="doc-field full"><div class="doc-field-label">التقدير اليومي من الراتب</div><div class="doc-field-val" style="color:var(--primary)">${formatMoney(openLog.dailyEarning)}</div></div>
+        </div>
+      </div>
+      <button class="btn btn-whatsapp btn-block" onclick="sendTeacherDailyWhatsApp('${openLog.id}')">إرسال ملخص اليوم للمدرس عبر الواتساب</button>
+      `
+    );
+
+    if (state.settings.autoWhatsAppOnCheckout && teacher.phone) {
+      setTimeout(() => sendTeacherDailyWhatsApp(openLog.id), 350);
+    }
   } else {
+    const mIn = calcShiftMetrics(nowTime, null);
     state.staffLogs.unshift({
       id: uid('log'),
       teacherId: teacher.id,
       date: today,
       checkIn: nowTime,
-      checkOut: null
+      checkOut: null,
+      lateMinutes: mIn.lateMinutes,
+      studentsCount: getTeacherDailyStudents(teacher.id, today)
     });
-    showToast(`تم تسجيل دخول ${teacher.name} الساعة ${nowTime}`, 'success');
+    saveState();
+    renderCurrentView();
+    const lateTxt = mIn.lateMinutes > 0 ? ` (تأخير ${formatMinutesText(mIn.lateMinutes)})` : '';
+    showToast(`تم تسجيل دخول ${teacher.name} الساعة ${formatTime12h(nowTime)}${lateTxt}`, 'success');
   }
 
-  saveState();
-  renderCurrentView();
   return true;
 }
 
@@ -1630,10 +2598,10 @@ function openQrScannerModal() {
     .join('');
 
   openModal(
-    'مسح باركود المعهد (دخول / خروج المدرس)',
+    'مسح باركود (مدرس / طالب)',
     `
     <div class="form-group">
-      <label class="form-label">اختر اسم المدرس (يُحفظ تلقائياً على جهازك):</label>
+      <label class="form-label">اختر اسم المدرس (عند مسح باركود المعهد):</label>
       <select id="self-teacher-select" class="select" onchange="localStorage.setItem('${SELF_TEACHER_KEY}', this.value)">
         ${teacherOpts}
       </select>
@@ -1641,12 +2609,12 @@ function openQrScannerModal() {
     <div id="qr-reader"></div>
     <div id="qr-camera-status" class="item-meta" style="text-align:center; margin-bottom:10px;">جاري تشغيل الكاميرا...</div>
     <div class="card" style="background:var(--surface-muted);">
-      <label class="form-label">أو إدخال يدوي / تسجيل مباشر:</label>
+      <label class="form-label">أو إدخال يدوي (كود معهد / مدرس / طالب):</label>
       <div class="toolbar" style="margin-bottom:8px;">
-        <input id="manual-barcode-input" class="input" placeholder="كود المعهد: ${INSTITUTE_QR_CODE} أو كود الأستاذ" />
-        <button class="btn btn-primary" onclick="if(processTeacherBarcode(document.getElementById('manual-barcode-input').value)) closeModal()">تأكيد</button>
+        <input id="manual-barcode-input" class="input" placeholder="مثال: TCH-1001 أو STD-1001" />
+        <button class="btn btn-primary" onclick="processTeacherBarcode(document.getElementById('manual-barcode-input').value)">تأكيد</button>
       </div>
-      <button class="btn btn-amber btn-block" onclick="if(processTeacherBarcode('${INSTITUTE_QR_CODE}', document.getElementById('self-teacher-select').value)) closeModal()">تسجيل دخول / خروج للمدرس المختار</button>
+      <button class="btn btn-amber btn-block" onclick="processTeacherBarcode('${INSTITUTE_QR_CODE}', document.getElementById('self-teacher-select').value)">تسجيل دخول / خروج للمدرس المختار</button>
     </div>
   `
   );
@@ -1659,15 +2627,14 @@ function openQrScannerModal() {
           { facingMode: 'environment' },
           { fps: 10, qrbox: { width: 220, height: 220 } },
           (decodedText) => {
-            if (processTeacherBarcode(decodedText)) {
-              closeModal();
-            }
+            stopQrScanner();
+            processTeacherBarcode(decodedText);
           },
           () => {}
         )
         .then(() => {
           const st = document.getElementById('qr-camera-status');
-          if (st) st.textContent = 'وجّه الكاميرا نحو باركود المعهد المثبت عند الباب';
+          if (st) st.textContent = 'وجّه الكاميرا نحو باركود المعهد أو هوية المدرس أو بطاقة الطالب';
         })
         .catch(() => {
           const st = document.getElementById('qr-camera-status');
@@ -1684,15 +2651,16 @@ function openQrScannerModal() {
 }
 
 /* ==========================================================================
-   5. FINANCE & EXPENSES VIEW
+   5. FINANCE & PAYMENTS (المدفوعات + وصولات الاستلام والقبض) VIEW
    ========================================================================== */
 function renderFinanceView() {
   const fin = getAllFinanceSummary();
+  const alerts = getDueInstallmentAlerts();
   const el = document.getElementById('view-finance');
 
   el.innerHTML = `
     <div class="card-hero">
-      <div class="hero-label">صافي ربح المعهد (المحصل - الرواتب - المصاريف)</div>
+      <div class="hero-label">صافي ربح المعهد (المحصل - الرواتب - المدفوعات)</div>
       <div class="hero-value">${formatMoney(fin.netInstitute)}</div>
       <div class="hero-row">
         <div>
@@ -1706,20 +2674,34 @@ function renderFinanceView() {
       </div>
     </div>
 
+    ${
+      alerts.length > 0
+        ? `
+        <div class="alert-banner">
+          <div class="alert-banner-top">
+            <strong style="font-size:0.86rem;">📅 أقساط مستحقة / متأخرة (${alerts.length})</strong>
+            <button class="btn btn-sm btn-whatsapp" onclick="sendAdminInstallmentsAlert()">تنبيه إدارة المعهد</button>
+          </div>
+          <div style="font-size:0.76rem;">انقر لإرسال قائمة الطلبة المستحقين لإدارة المعهد عبر الواتساب</div>
+        </div>
+        `
+        : ''
+    }
+
     <div class="stats-grid">
       <div class="stat-card">
         <div class="stat-label">رواتب الكادر</div>
         <div class="stat-value" style="color:var(--primary)">${formatMoney(fin.totalSalaries)}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">مصاريف المعهد</div>
+        <div class="stat-label">المدفوعات</div>
         <div class="stat-value" style="color:var(--danger)">${formatMoney(fin.totalExpenses)}</div>
       </div>
     </div>
 
     <div class="segmented">
-      <button class="seg-btn ${financeSubTab === 'summary' ? 'active' : ''}" onclick="financeSubTab='summary'; renderFinanceView()">الوصولات (${state.payments.length})</button>
-      <button class="seg-btn ${financeSubTab === 'expenses' ? 'active' : ''}" onclick="financeSubTab='expenses'; renderFinanceView()">المصاريف (${state.expenses.length})</button>
+      <button class="seg-btn ${financeSubTab === 'summary' ? 'active' : ''}" onclick="financeSubTab='summary'; renderFinanceView()">وصولات القبض (${state.payments.length})</button>
+      <button class="seg-btn ${financeSubTab === 'expenses' ? 'active' : ''}" onclick="financeSubTab='expenses'; renderFinanceView()">المدفوعات (${state.expenses.length})</button>
     </div>
 
     <div id="finance-sub-content"></div>
@@ -1729,49 +2711,78 @@ function renderFinanceView() {
   if (financeSubTab === 'summary') {
     sub.innerHTML = `
       <div class="section-header">
-        <h2 class="section-title">آخر الدفعات والوصولات</h2>
+        <h2 class="section-title">وصولات الاستلام والقبض</h2>
+        <button class="btn btn-sm btn-primary" onclick="classesSubTab='students'; switchView('classes')">+ وصل قبض لطالب</button>
       </div>
       ${
         state.payments.length === 0
-          ? '<div class="empty-state">لا توجد دفعات مسجلة بعد.</div>'
+          ? '<div class="empty-state">لا توجد وصولات قبض مسجلة بعد.</div>'
           : state.payments
-              .slice(0, 20)
+              .slice(0, 30)
               .map((p) => {
                 const s = state.students.find((st) => st.id === p.studentId);
                 return `
                   <div class="att-row">
                     <div>
                       <div class="item-title" style="font-size:0.88rem">${escapeHTML(s?.name || 'طالب محذوف')}</div>
-                      <div class="item-meta">#${escapeHTML(p.receiptNo || '-')} • ${p.date} • ${escapeHTML(p.note)}</div>
+                      <div class="item-meta">#${escapeHTML(p.receiptNo || '-')} • ${p.date} • ${escapeHTML(p.paymentMethod || 'نقدي')} • ${escapeHTML(p.note || '')}</div>
                     </div>
                     <div style="display:flex; align-items:center; gap:6px;">
                       <span class="badge badge-success">+ ${formatMoney(p.amount)}</span>
-                      <button class="btn btn-sm btn-secondary" onclick="openReceiptModal('${p.id}')">الوصل</button>
+                      <button class="btn btn-sm btn-secondary" onclick="openReceiptModal('${p.id}')">وصل القبض</button>
                     </div>
                   </div>
                 `;
               })
               .join('')
       }
+      ${
+        (state.teacherPayouts || []).length > 0
+          ? `
+          <div class="section-header" style="margin-top:16px;">
+            <h2 class="section-title">سندات رواتب وسلف الكادر</h2>
+          </div>
+          ${state.teacherPayouts
+            .slice(0, 15)
+            .map((tp) => {
+              const t = state.teachers.find((x) => x.id === tp.teacherId);
+              return `
+                <div class="att-row">
+                  <div>
+                    <div class="item-title" style="font-size:0.88rem">${escapeHTML(t?.name || 'أستاذ')} (${escapeHTML(tp.type)})</div>
+                    <div class="item-meta">#${escapeHTML(tp.voucherNo || tp.id.slice(-4))} • ${tp.date} • ${escapeHTML(tp.note || '')}</div>
+                  </div>
+                  <div style="display:flex; align-items:center; gap:6px;">
+                    <span class="badge badge-warning">${formatMoney(tp.amount)}</span>
+                    <button class="btn btn-sm btn-secondary" onclick="openTeacherPayoutVoucherModal('${tp.id}')">السند</button>
+                  </div>
+                </div>
+              `;
+            })
+            .join('')}
+          `
+          : ''
+      }
     `;
   } else {
     sub.innerHTML = `
       <div class="section-header">
-        <h2 class="section-title">مصاريف المعهد</h2>
-        <button class="btn btn-sm btn-primary" onclick="openExpenseModal()">+ مصروف جديد</button>
+        <h2 class="section-title">المدفوعات وسندات الصرف</h2>
+        <button class="btn btn-sm btn-primary" onclick="openExpenseModal()">+ سند دفع جديد</button>
       </div>
       ${
         state.expenses.length === 0
-          ? '<div class="empty-state">لا توجد مصاريف مسجلة.</div>'
+          ? '<div class="empty-state">لا توجد مدفوعات مسجلة.</div>'
           : state.expenses
               .map((ex) => `
                 <div class="att-row">
                   <div>
                     <div class="item-title" style="font-size:0.88rem">${escapeHTML(ex.title)}</div>
-                    <div class="item-meta">${escapeHTML(ex.category)} • ${ex.date}</div>
+                    <div class="item-meta">#${escapeHTML(ex.voucherNo || '-')} • ${escapeHTML(ex.category)} • ${ex.date}${ex.recipient ? ` • ${escapeHTML(ex.recipient)}` : ''}</div>
                   </div>
                   <div style="display:flex; align-items:center; gap:6px;">
                     <span class="badge badge-danger">- ${formatMoney(ex.amount)}</span>
+                    <button class="btn btn-sm btn-secondary" onclick="openExpenseVoucherModal('${ex.id}')">الوصل</button>
                     <button class="btn btn-sm btn-danger" onclick="deleteExpense('${ex.id}')">حذف</button>
                   </div>
                 </div>
@@ -1784,12 +2795,16 @@ function renderFinanceView() {
 
 function openExpenseModal() {
   openModal(
-    'تسجيل مصروفات المعهد',
+    'تسجيل مدفوعات (سند صرف / وصل دفع)',
     `
     <form onsubmit="saveExpenseForm(event)">
       <div class="form-group">
-        <label class="form-label">بيان المصروف</label>
+        <label class="form-label">بيان الدفع</label>
         <input required name="title" class="input" placeholder="مثال: فاتورة كهرباء / إيجار / قرطاسية" />
+      </div>
+      <div class="form-group">
+        <label class="form-label">المستلم / الجهة المدفوع لها</label>
+        <input name="recipient" class="input" placeholder="اسم الشخص أو الشركة" />
       </div>
       <div class="form-row">
         <div class="form-group">
@@ -1798,6 +2813,7 @@ function openExpenseModal() {
             <option value="إيجار">إيجار</option>
             <option value="كهرباء ومولدة">كهرباء ومولدة</option>
             <option value="قرطاسية">قرطاسية</option>
+            <option value="رواتب وأجور">رواتب وأجور</option>
             <option value="خدمات وتنظيف">خدمات وتنظيف</option>
             <option value="أخرى">أخرى</option>
           </select>
@@ -1807,11 +2823,25 @@ function openExpenseModal() {
           <input required type="number" min="1" name="amount" class="input" />
         </div>
       </div>
-      <div class="form-group">
-        <label class="form-label">التاريخ</label>
-        <input required type="date" name="date" class="input" value="${todayISO()}" />
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">طريقة الدفع</label>
+          <select name="paymentMethod" class="select">
+            <option value="نقدي">نقدي</option>
+            <option value="زين كاش">زين كاش</option>
+            <option value="تحويل مصرفي">تحويل مصرفي</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">التاريخ</label>
+          <input required type="date" name="date" class="input" value="${todayISO()}" />
+        </div>
       </div>
-      <button type="submit" class="btn btn-primary btn-block">حفظ المصروف</button>
+      <div class="form-group">
+        <label class="form-label">ملاحظات إضافية</label>
+        <input name="note" class="input" placeholder="اختياري..." />
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">حفظ وإصدار وصل الدفع</button>
     </form>
   `
   );
@@ -1820,48 +2850,190 @@ function openExpenseModal() {
 function saveExpenseForm(e) {
   e.preventDefault();
   const fd = new FormData(e.target);
-  state.expenses.unshift({
+  const item = {
     id: uid('ex'),
+    voucherNo: String(2001 + state.expenses.length),
     title: fd.get('title').trim(),
+    recipient: fd.get('recipient').trim(),
     category: fd.get('category'),
+    paymentMethod: fd.get('paymentMethod') || 'نقدي',
     amount: Number(fd.get('amount')) || 0,
-    date: fd.get('date')
-  });
+    date: fd.get('date'),
+    time: new Date().toTimeString().slice(0, 5),
+    note: fd.get('note').trim()
+  };
+  state.expenses.unshift(item);
   saveState();
-  closeModal();
-  showToast('تم تسجيل المصروف', 'success');
+  showToast('تم تسجيل الدفعة وإصدار وصل الصرف', 'success');
   renderCurrentView();
+  openExpenseVoucherModal(item.id);
+}
+
+function openExpenseVoucherModal(expenseId) {
+  const ex = state.expenses.find((x) => x.id === expenseId);
+  if (!ex) return;
+  openModal(
+    'وصل دفع / سند صرف رسمي',
+    `
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.98rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">رقم السند: #${escapeHTML(ex.voucherNo || ex.id.slice(-4))} • ${escapeHTML(ex.date)} ${ex.time ? `(${formatTime12h(ex.time)})` : ''}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge payout">وصل دفع / صرف</span>
+      </div>
+      <div class="doc-amount-box payout">
+        <span style="font-size:0.84rem; font-weight:700;">المبلغ المدفوع</span>
+        <strong style="font-size:1.25rem; color:var(--danger);">${formatMoney(ex.amount)}</strong>
+      </div>
+      <div class="doc-grid">
+        <div class="doc-field full"><div class="doc-field-label">البيان</div><div class="doc-field-val">${escapeHTML(ex.title)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المستلم</div><div class="doc-field-val">${escapeHTML(ex.recipient || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">التصنيف</div><div class="doc-field-val">${escapeHTML(ex.category)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">طريقة الدفع</div><div class="doc-field-val">${escapeHTML(ex.paymentMethod || 'نقدي')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">ملاحظات</div><div class="doc-field-val">${escapeHTML(ex.note || '-')}</div></div>
+      </div>
+      <div class="doc-signatures">
+        <div>توقيع المستلم<div class="sig-line">الاسم والتوقيع</div></div>
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+      </div>
+    </div>
+    <button class="btn btn-primary btn-block no-print" onclick="window.print()">طباعة وصل الدفع</button>
+    `
+  );
 }
 
 function deleteExpense(expenseId) {
-  if (!confirm('حذف هذا المصروف؟')) return;
+  if (!confirm('حذف سجل الدفع هذا؟')) return;
   state.expenses = state.expenses.filter((x) => x.id !== expenseId);
   saveState();
   renderFinanceView();
 }
 
 /* ==========================================================================
-   SETTINGS, PIN LOCK & BACKUP MODAL
+   SETTINGS (LOGO, SHIFT HOURS, ACADEMIC YEAR, ADMIN PHONE), PIN & BACKUP
    ========================================================================== */
+let tempInstituteLogoData = null;
+
+async function handleInstituteLogoInput(e) {
+  const file = e.target.files?.[0];
+  if (!file) return;
+  try {
+    const dataUrl = await compressImageToDataUrl(file, 240, 0.85);
+    tempInstituteLogoData = dataUrl;
+    const prev = document.getElementById('logo-upload-preview');
+    if (prev) prev.innerHTML = `<img src="${dataUrl}" alt="شعار المعهد" />`;
+    showToast('تم تحميل شعار المعهد — اضغط حفظ الإعدادات للتطبيق', 'success');
+  } catch {
+    showToast('تعذر قراءة الشعار، اختر صورة صالحة', 'error');
+  }
+}
+
+function resetInstituteLogoTemp() {
+  tempInstituteLogoData = '';
+  const prev = document.getElementById('logo-upload-preview');
+  if (prev) prev.innerHTML = defaultGradCapSvg(26);
+}
+
 function openSettingsModal() {
+  const s = state.settings;
+  tempInstituteLogoData = s.instituteLogo || '';
   openModal(
     'الإعدادات والنسخ الاحتياطي',
     `
     <form onsubmit="saveSettingsForm(event)">
       <div class="form-group">
-        <label class="form-label">اسم المعهد</label>
-        <input required name="instituteName" class="input" value="${escapeHTML(state.settings.instituteName)}" />
+        <label class="form-label">شعار المعهد (يظهر بالواجهة والوصولات والاستمارات والهويات)</label>
+        <div class="logo-upload-row">
+          <div id="logo-upload-preview" class="logo-upload-preview">${getInstituteLogoHtml(26)}</div>
+          <div style="display:flex; flex-direction:column; gap:6px; flex:1;">
+            <label class="btn btn-sm btn-secondary" style="cursor:pointer;">
+              رفع / تغيير الشعار
+              <input type="file" accept="image/*" hidden onchange="handleInstituteLogoInput(event)" />
+            </label>
+            <button type="button" class="btn btn-sm btn-danger" onclick="resetInstituteLogoTemp()">إعادة الشعار الافتراضي</button>
+          </div>
+        </div>
       </div>
+
       <div class="form-group">
-        <label class="form-label">أساس حساب نسبة راتب الكادر</label>
-        <select name="salaryBasis" class="select">
-          <option value="paid" ${state.settings.salaryBasis === 'paid' ? 'selected' : ''}>من الأقساط المدفوعة فعلياً (موصى به)</option>
-          <option value="total" ${state.settings.salaryBasis === 'total' ? 'selected' : ''}>من إجمالي الأقساط المقررة</option>
-        </select>
+        <label class="form-label">اسم المعهد</label>
+        <input required name="instituteName" class="input" value="${escapeHTML(s.instituteName)}" />
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">رقم واتساب إدارة المعهد (لتنبيهات الأقساط والدوام)</label>
+        <input type="tel" name="adminPhone" class="input" placeholder="0770xxxxxxx" value="${escapeHTML(s.adminPhone || '')}" />
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">بداية الدوام الرسمي</label>
+          <input required type="time" name="shiftStart" class="input" value="${escapeHTML(s.shiftStart || '15:00')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">نهاية الدوام الرسمي</label>
+          <input required type="time" name="shiftEnd" class="input" value="${escapeHTML(s.shiftEnd || '20:30')}" />
+        </div>
+      </div>
+
+      <hr style="border:none; border-top:1px dashed var(--border); margin:12px 0;" />
+      <div class="item-meta" style="font-weight:800; color:var(--primary); margin-bottom:8px;">مواعيد السنة الدراسية والتسجيل</div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">العام الدراسي</label>
+          <input name="academicYearName" class="input" placeholder="2026 - 2027" value="${escapeHTML(s.academicYearName || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">عدد أشهر السنة</label>
+          <input required type="number" min="1" max="24" name="academicMonths" class="input" value="${s.academicMonths || 10}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">بداية السنة الدراسية</label>
+          <input type="date" name="academicStartDate" class="input" value="${escapeHTML(s.academicStartDate || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">نهاية السنة الدراسية</label>
+          <input type="date" name="academicEndDate" class="input" value="${escapeHTML(s.academicEndDate || '')}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">بدء استقبال التسجيل</label>
+          <input type="date" name="registrationOpenDate" class="input" value="${escapeHTML(s.registrationOpenDate || '')}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">إغلاق التسجيل</label>
+          <input type="date" name="registrationCloseDate" class="input" value="${escapeHTML(s.registrationCloseDate || '')}" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">تنبيه القسط قبل (أيام)</label>
+          <input type="number" min="1" max="30" name="installmentAlertDays" class="input" value="${s.installmentAlertDays || 7}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">أساس نسبة الراتب</label>
+          <select name="salaryBasis" class="select">
+            <option value="paid" ${s.salaryBasis === 'paid' ? 'selected' : ''}>الأقساط المدفوعة</option>
+            <option value="total" ${s.salaryBasis === 'total' ? 'selected' : ''}>إجمالي الأقساط</option>
+          </select>
+        </div>
+      </div>
+      <div class="form-group" style="display:flex; align-items:center; gap:8px;">
+        <input type="checkbox" id="chk-auto-wa" name="autoWhatsAppOnCheckout" ${s.autoWhatsAppOnCheckout !== false ? 'checked' : ''} />
+        <label for="chk-auto-wa" style="font-size:0.84rem; font-weight:700;">فتح تنبيه الواتساب تلقائياً للمدرس بعد تسجيل الخروج</label>
       </div>
       <div class="form-group">
         <label class="form-label">رمز قفل الأمان (PIN) — اتركه فارغاً لإلغاء القفل</label>
-        <input type="password" inputmode="numeric" maxlength="6" name="pinCode" class="input" placeholder="مثال: 1234" value="${escapeHTML(state.settings.pinCode || '')}" />
+        <input type="password" inputmode="numeric" maxlength="6" name="pinCode" class="input" placeholder="مثال: 1234" value="${escapeHTML(s.pinCode || '')}" />
       </div>
       <button type="submit" class="btn btn-primary btn-block">حفظ الإعدادات</button>
     </form>
@@ -1884,12 +3056,31 @@ function openSettingsModal() {
 function saveSettingsForm(e) {
   e.preventDefault();
   const fd = new FormData(e.target);
+  const startD = fd.get('academicStartDate');
+  const endD = fd.get('academicEndDate');
+  const monthsVal = Number(fd.get('academicMonths')) || (startD && endD ? monthsBetweenISO(startD, endD) : 10);
+
   state.settings.instituteName = fd.get('instituteName').trim();
+  if (tempInstituteLogoData !== null) {
+    state.settings.instituteLogo = tempInstituteLogoData;
+  }
+  state.settings.adminPhone = fd.get('adminPhone').trim();
+  state.settings.shiftStart = fd.get('shiftStart') || '15:00';
+  state.settings.shiftEnd = fd.get('shiftEnd') || '20:30';
+  state.settings.academicYearName = fd.get('academicYearName').trim();
+  state.settings.academicStartDate = startD;
+  state.settings.academicEndDate = endD;
+  state.settings.academicMonths = Math.max(1, monthsVal);
+  state.settings.registrationOpenDate = fd.get('registrationOpenDate');
+  state.settings.registrationCloseDate = fd.get('registrationCloseDate');
+  state.settings.installmentAlertDays = Math.max(1, Number(fd.get('installmentAlertDays')) || 7);
   state.settings.salaryBasis = fd.get('salaryBasis');
+  state.settings.autoWhatsAppOnCheckout = Boolean(fd.get('autoWhatsAppOnCheckout'));
   state.settings.pinCode = fd.get('pinCode').trim();
+
   saveState();
   closeModal();
-  showToast('تم حفظ الإعدادات', 'success');
+  showToast('تم حفظ الإعدادات وتحديث الشعار ومواعيد الدوام', 'success');
   renderCurrentView();
 }
 
@@ -1909,7 +3100,13 @@ function importBackup(e) {
   reader.onload = () => {
     try {
       const parsed = JSON.parse(reader.result);
-      state = { ...getDefaultState(), ...parsed };
+      const def = getDefaultState();
+      state = {
+        ...def,
+        ...parsed,
+        settings: { ...def.settings, ...(parsed.settings || {}) },
+        attendanceTimes: parsed.attendanceTimes || {}
+      };
       saveState();
       closeModal();
       showToast('تم استيراد البيانات بنجاح', 'success');
@@ -1932,6 +3129,7 @@ function clearAllData() {
     expenses: [],
     teacherPayouts: [],
     attendance: {},
+    attendanceTimes: {},
     exams: [],
     staffLogs: []
   };
@@ -1987,8 +3185,29 @@ function initPinLock() {
 }
 
 /* ==========================================================================
-   INITIALIZATION
+   INITIALIZATION & DEEP-LINK QR CHECK-IN HANDLER
    ========================================================================== */
+function handleUrlCheckin() {
+  try {
+    const params = new URLSearchParams(window.location.search);
+    const teacherCode = params.get('checkin');
+    const studentCode = params.get('student_checkin');
+    if (teacherCode) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setTimeout(() => {
+        switchView('staff');
+        processTeacherBarcode(teacherCode);
+      }, 250);
+    } else if (studentCode) {
+      window.history.replaceState({}, document.title, window.location.pathname);
+      setTimeout(() => {
+        switchView('attendance');
+        processStudentBarcode(studentCode);
+      }, 250);
+    }
+  } catch {}
+}
+
 document.addEventListener('DOMContentLoaded', () => {
   document.querySelectorAll('.nav-item').forEach((btn) => {
     btn.addEventListener('click', () => switchView(btn.dataset.view));
@@ -2013,4 +3232,5 @@ document.addEventListener('DOMContentLoaded', () => {
 
   initPinLock();
   renderCurrentView();
+  handleUrlCheckin();
 });
