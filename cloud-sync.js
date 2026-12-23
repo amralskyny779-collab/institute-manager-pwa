@@ -142,8 +142,152 @@ function getInstituteDocRef(cfg) {
   return cloudDb.collection('institutes').doc(code);
 }
 
+function getPublicRosterDocRef(cfg) {
+  return getInstituteDocRef(cfg).collection('public').doc('roster');
+}
+
 function getCheckinsColRef(cfg) {
   return getInstituteDocRef(cfg).collection('checkins');
+}
+
+function getCompactCloudLinkParams() {
+  const cfg = getCloudConfig();
+  if (!cfg.enabled || !cfg.projectId || !cfg.apiKey) return null;
+  return {
+    p: cfg.projectId.trim(),
+    k: cfg.apiKey.trim(),
+    c: sanitizeCode(cfg.instituteCode),
+    d: (cfg.authDomain || `${cfg.projectId.trim()}.firebaseapp.com`).trim(),
+    a: (cfg.appId || '').trim()
+  };
+}
+
+async function initKioskCloudDb(fbParams) {
+  if (!fbParams || !fbParams.p || !fbParams.k) return null;
+  await ensureFirebaseSdk();
+  const fbCfg = {
+    apiKey: String(fbParams.k).trim(),
+    authDomain: String(fbParams.d || `${fbParams.p}.firebaseapp.com`).trim(),
+    projectId: String(fbParams.p).trim(),
+    appId: String(fbParams.a || '').trim()
+  };
+  const appName = `kiosk_${fbCfg.projectId}`;
+  const existing = (window.firebase.apps || []).find((a) => a.name === appName);
+  const kApp = existing || window.firebase.initializeApp(fbCfg, appName);
+  const kDb = kApp.firestore();
+  const code = sanitizeCode(fbParams.c || 'nukhba-main');
+  return { db: kDb, code, instRef: kDb.collection('institutes').doc(code) };
+}
+
+async function fetchKioskPublicRoster(fbParams) {
+  try {
+    const client = await initKioskCloudDb(fbParams);
+    if (!client) return { ok: false, reason: 'no_config' };
+    try {
+      const snap = await client.instRef.collection('public').doc('roster').get();
+      if (snap.exists && snap.data()) {
+        return { ok: true, data: snap.data(), source: 'public_roster' };
+      }
+    } catch (err) {
+      // Fallback: if Firestore is in test mode or device is signed in, try main doc
+      try {
+        const mainSnap = await client.instRef.get();
+        if (mainSnap.exists && mainSnap.data()?.payload) {
+          const parsed = typeof mainSnap.data().payload === 'string'
+            ? JSON.parse(mainSnap.data().payload)
+            : mainSnap.data().payload;
+          const today = todayISO();
+          const openTeachers = {};
+          (parsed.staffLogs || []).forEach((l) => {
+            if (l.date === today && !l.checkOut && l.teacherId) {
+              openTeachers[l.teacherId] = { checkIn: l.checkIn, logId: l.id };
+            }
+          });
+          return {
+            ok: true,
+            source: 'main_doc',
+            data: {
+              instituteName: parsed.settings?.instituteName || '',
+              shiftStart: parsed.settings?.shiftStart || '15:00',
+              shiftEnd: parsed.settings?.shiftEnd || '20:30',
+              adminPhone: parsed.settings?.adminPhone || '',
+              today,
+              openTeachers,
+              teachers: (parsed.teachers || []).map((t) => ({
+                id: t.id,
+                name: t.name,
+                subject: t.subject || '',
+                barcode: t.barcode || ''
+              }))
+            }
+          };
+        }
+      } catch {}
+      return { ok: false, reason: String(err?.code || err?.message || 'permission-denied') };
+    }
+    return { ok: false, reason: 'not_found' };
+  } catch (err) {
+    return { ok: false, reason: String(err?.message || 'network_error') };
+  }
+}
+
+async function publishKioskCloudCheckin(fbParams, personType, action, person, extra = {}) {
+  try {
+    const client = await initKioskCloudDb(fbParams);
+    if (!client) return { ok: false, error: 'الربط السحابي غير مفعّل' };
+    const ev = {
+      id: uid('chk'),
+      deviceId: getDeviceId(),
+      personType,
+      action, // 'in' | 'out' | 'toggle'
+      personId: person.id || '',
+      name: person.name || '',
+      barcode: person.barcode || '',
+      date: extra.date || todayISO(),
+      time: extra.time || new Date().toTimeString().slice(0, 5),
+      studentsCount: extra.studentsCount !== undefined ? extra.studentsCount : 0,
+      studentsNames: Array.isArray(extra.studentsNames) ? extra.studentsNames : [],
+      workedMinutes: extra.workedMinutes !== undefined ? extra.workedMinutes : 0,
+      source: 'wall_qr',
+      ts: Date.now()
+    };
+    await client.instRef.collection('checkins').add(ev);
+    return { ok: true, id: ev.id };
+  } catch (err) {
+    return { ok: false, error: err?.message || 'فشل إرسال السجل للسحابة' };
+  }
+}
+
+async function syncPublicRosterToCloud(cfg) {
+  if (!cfg || !cfg.enabled || !cloudDb) return false;
+  try {
+    const today = todayISO();
+    const openTeachers = {};
+    (state.staffLogs || []).forEach((l) => {
+      if (l.date === today && !l.checkOut && l.teacherId) {
+        openTeachers[l.teacherId] = { checkIn: l.checkIn, logId: l.id };
+      }
+    });
+    const teachers = (state.teachers || []).map((t) => ({
+      id: t.id,
+      name: t.name,
+      subject: t.subject || '',
+      barcode: t.barcode || ''
+    }));
+    await getPublicRosterDocRef(cfg).set({
+      instituteName: state.settings.instituteName || '',
+      shiftStart: state.settings.shiftStart || '15:00',
+      shiftEnd: state.settings.shiftEnd || '20:30',
+      adminPhone: state.settings.adminPhone || '',
+      today,
+      openTeachers,
+      teachers,
+      updatedAt: Date.now()
+    });
+    return true;
+  } catch {
+    return false;
+  }
 }
 
 async function initCloudSync() {
@@ -237,7 +381,7 @@ function attachCloudListeners(cfg) {
             teacherPayouts: parsed.teacherPayouts || [],
             attendance: parsed.attendance || {},
             attendanceTimes: parsed.attendanceTimes || {},
-      attendanceTeachers: parsed.attendanceTeachers || {},
+            attendanceTeachers: parsed.attendanceTeachers || {},
             exams: parsed.exams || [],
             staffLogs: parsed.staffLogs || [],
             notifications: parsed.notifications || []
@@ -263,63 +407,176 @@ function attachCloudListeners(cfg) {
   );
 
   // Listen to real-time check-in/out events from OTHER devices (wall QR scans!)
-  const sinceTs = Number(localStorage.getItem('institute_last_checkin_seen') || (Date.now() - 60000));
+  // Default lookback: start of today so check-ins scanned while admin app was closed are never missed
+  const startOfTodayTs = new Date(`${todayISO()}T00:00:00`).getTime();
+  const savedSeenTs = Number(localStorage.getItem('institute_last_checkin_seen') || 0);
+  const sinceTs = savedSeenTs > 0 ? Math.min(savedSeenTs, Date.now()) : startOfTodayTs;
+
   cloudUnsubCheckins = getCheckinsColRef(cfg)
     .where('ts', '>', sinceTs)
     .orderBy('ts', 'asc')
-    .limit(50)
+    .limit(100)
     .onSnapshot(
       (qs) => {
         let maxTs = Number(localStorage.getItem('institute_last_checkin_seen') || sinceTs);
         qs.docChanges().forEach((chg) => {
           if (chg.type !== 'added') return;
           const ev = chg.doc.data() || {};
+          if (!ev.id) ev.id = chg.doc.id;
           const ts = Number(ev.ts) || 0;
           if (ts > maxTs) maxTs = ts;
           if (ev.deviceId === myDeviceId) return; // Already handled locally
           handleIncomingCloudCheckin(ev);
         });
-        localStorage.setItem('institute_last_checkin_seen', String(maxTs));
+        if (maxTs > 0) localStorage.setItem('institute_last_checkin_seen', String(maxTs));
       },
       () => {}
     );
 }
 
 function handleIncomingCloudCheckin(ev) {
-  const title = ev.action === 'out'
-    ? `خروج ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`
-    : `دخول ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`;
-  const namesTxt = Array.isArray(ev.studentsNames) && ev.studentsNames.length ? ` (${ev.studentsNames.join('، ')})` : '';
-  const body = `الساعة ${formatTime12h(ev.time)} • ${ev.date || todayISO()}${ev.studentsCount !== undefined ? ` • طلاب اليوم: ${ev.studentsCount}${namesTxt}` : ''} (عبر باركود الحائط)`;
+  const evId = ev.id || '';
+  const evDate = ev.date || todayISO();
+  const evTime = ev.time || new Date().toTimeString().slice(0, 5);
 
-  // Avoid duplicate notification by event id
-  const exists = (state.notifications || []).some((n) => n.cloudEventId === ev.id);
-  if (exists) return;
+  // Avoid duplicate processing by cloud event ID
+  const alreadyNotified = evId && (state.notifications || []).some((n) => n.cloudEventId === evId);
+  const alreadyLogged = evId && (state.staffLogs || []).some((l) => l.cloudInEventId === evId || l.cloudOutEventId === evId);
+  if (alreadyNotified || alreadyLogged) return;
+
+  let appliedAction = ev.action === 'out' ? 'out' : 'in';
+  let stateMutated = false;
+  let extraBody = '';
 
   cloudApplyingRemote = true;
   try {
+    if (ev.personType === 'teacher') {
+      const teacher = (state.teachers || []).find(
+        (t) =>
+          (ev.personId && t.id === ev.personId) ||
+          (ev.barcode && String(t.barcode || '').toLowerCase() === String(ev.barcode).toLowerCase()) ||
+          (ev.name && t.name === ev.name)
+      );
+
+      if (teacher) {
+        if (!state.staffLogs) state.staffLogs = [];
+        const openLog = state.staffLogs.find((l) => l.teacherId === teacher.id && l.date === evDate && !l.checkOut);
+        const shouldCheckout =
+          ev.action === 'out' ||
+          (ev.action === 'toggle' && Boolean(openLog)) ||
+          (ev.action === 'in' && openLog && Math.abs(timeToMinutes(evTime) - timeToMinutes(openLog.checkIn)) >= 2);
+
+        if (shouldCheckout && openLog) {
+          appliedAction = 'out';
+          openLog.checkOut = evTime;
+          openLog.cloudOutEventId = evId;
+          const m = calcShiftMetrics(openLog.checkIn, openLog.checkOut);
+          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+          openLog.workedMinutes = m.workedMinutes;
+          openLog.lateMinutes = m.lateMinutes;
+          openLog.studentsCount = stuDetails.count;
+          openLog.studentsNames = stuDetails.names;
+          const stAfter = calculateTeacherStats(teacher, evDate);
+          openLog.dailyEarning = stAfter.dailyEstimatedPay;
+          const namesTxt = stuDetails.names.length ? ` (${stuDetails.names.join('، ')})` : '';
+          extraBody = ` • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${stuDetails.count}${namesTxt}`;
+          stateMutated = true;
+        } else if (ev.action === 'out' && !openLog) {
+          appliedAction = 'out';
+          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+          state.staffLogs.unshift({
+            id: uid('log'),
+            teacherId: teacher.id,
+            date: evDate,
+            checkIn: evTime,
+            checkOut: evTime,
+            workedMinutes: 0,
+            lateMinutes: 0,
+            studentsCount: stuDetails.count,
+            studentsNames: stuDetails.names,
+            cloudOutEventId: evId
+          });
+          stateMutated = true;
+        } else if (!openLog) {
+          appliedAction = 'in';
+          const mIn = calcShiftMetrics(evTime, null);
+          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+          state.staffLogs.unshift({
+            id: uid('log'),
+            teacherId: teacher.id,
+            date: evDate,
+            checkIn: evTime,
+            checkOut: null,
+            lateMinutes: mIn.lateMinutes,
+            studentsCount: stuDetails.count,
+            studentsNames: stuDetails.names,
+            cloudInEventId: evId
+          });
+          const lateTxt = mIn.lateMinutes > 0 ? ` • تأخير ${formatMinutesText(mIn.lateMinutes)}` : '';
+          extraBody = `${lateTxt} • طلاب اليوم: ${stuDetails.count}`;
+          stateMutated = true;
+        }
+      }
+    } else if (ev.personType === 'student') {
+      const student = (state.students || []).find(
+        (s) =>
+          (ev.personId && s.id === ev.personId) ||
+          (ev.barcode && String(s.barcode || '').toLowerCase() === String(ev.barcode).toLowerCase()) ||
+          (ev.name && s.name === ev.name)
+      );
+      if (student && student.classId) {
+        const key = `${evDate}::${student.classId}`;
+        if (!state.attendance) state.attendance = {};
+        if (!state.attendance[key]) state.attendance[key] = {};
+        if (!state.attendanceTimes) state.attendanceTimes = {};
+        if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+        const rec = state.attendanceTimes[key][student.id] || { checkIn: null, checkOut: null };
+        if (ev.action === 'out' || (rec.checkIn && !rec.checkOut && ev.action === 'toggle')) {
+          appliedAction = 'out';
+          rec.checkOut = evTime;
+        } else {
+          appliedAction = 'in';
+          rec.checkIn = evTime;
+          rec.checkOut = null;
+        }
+        state.attendance[key][student.id] = 'present';
+        state.attendanceTimes[key][student.id] = rec;
+        stateMutated = true;
+      }
+    }
+
+    const title = appliedAction === 'out'
+      ? `خروج ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`
+      : `دخول ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`;
+    const body = `الساعة ${formatTime12h(evTime)} • ${evDate}${extraBody} (عبر باركود الحائط)`;
+
     if (!state.notifications) state.notifications = [];
     state.notifications.unshift({
       id: uid('ntf'),
-      cloudEventId: ev.id || '',
+      cloudEventId: evId,
       title,
       body,
-      type: ev.action === 'out' ? 'out' : 'in',
-      date: ev.date || todayISO(),
-      time: ev.time || new Date().toTimeString().slice(0, 5),
+      type: appliedAction === 'out' ? 'out' : 'in',
+      date: evDate,
+      time: evTime,
       read: false
     });
     if (state.notifications.length > 80) state.notifications = state.notifications.slice(0, 80);
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+
+    updateNotifBadge();
+    playNotifChime();
+    showToast(`🔔 ${title}`, 'success');
+    if ('Notification' in window && Notification.permission === 'granted') {
+      try { new Notification(title, { body }); } catch {}
+    }
   } finally {
     cloudApplyingRemote = false;
   }
 
-  updateNotifBadge();
-  playNotifChime();
-  showToast(`🔔 ${title}`, 'success');
-  if ('Notification' in window && Notification.permission === 'granted') {
-    try { new Notification(title, { body }); } catch {}
+  if (stateMutated) {
+    renderCurrentView();
+    scheduleCloudPush();
   }
 }
 
@@ -353,6 +610,8 @@ async function pushStateToCloud(showMessage = true) {
       },
       { merge: true }
     );
+    // Also publish lightweight public roster for wall QR teacher phones (non-blocking if rules not updated yet)
+    syncPublicRosterToCloud(cfg);
     cloudLastSyncAt = ts;
     setCloudStatus('online');
     if (showMessage) showToast('تم رفع جميع البيانات إلى السحابة بنجاح', 'success');
@@ -506,6 +765,12 @@ service cloud.firestore {
     match /institutes/{instituteId} {
       // قراءة ومزامنة بيانات المعهد للإدارة المسجّلة فقط
       allow read, write: if request.auth != null;
+
+      // قائمة أسماء المدرسين لشاشة باركود الحائط (بدون بيانات مالية أو طلاب)
+      match /public/roster {
+        allow read: if true;
+        allow write: if request.auth != null;
+      }
 
       // أحداث تسجيل الدخول والخروج عبر باركود الحائط
       match /checkins/{eventId} {

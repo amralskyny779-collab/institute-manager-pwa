@@ -147,12 +147,84 @@ function compressImageToDataUrl(file, maxSize = 260, quality = 0.82) {
   });
 }
 
-function buildDeepLinkUrl(paramName, code) {
+function encodeQrPayloadObj(obj) {
+  try {
+    const json = JSON.stringify(obj);
+    const bytes = new TextEncoder().encode(json);
+    let bin = '';
+    for (let i = 0; i < bytes.length; i++) bin += String.fromCharCode(bytes[i]);
+    return btoa(bin).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  } catch {
+    return '';
+  }
+}
+
+function decodeQrPayloadObj(str) {
+  try {
+    if (!str) return null;
+    let b64 = String(str).replace(/-/g, '+').replace(/_/g, '/');
+    while (b64.length % 4) b64 += '=';
+    const bin = atob(b64);
+    const bytes = new Uint8Array(bin.length);
+    for (let i = 0; i < bin.length; i++) bytes[i] = bin.charCodeAt(i);
+    const json = new TextDecoder().decode(bytes);
+    return JSON.parse(json);
+  } catch {
+    return null;
+  }
+}
+
+function buildDeepLinkUrl(paramName, code, extraParams = {}) {
   const base = window.location.href.split('?')[0].split('#')[0];
   if (base.startsWith('http://') || base.startsWith('https://')) {
-    return `${base}?${paramName}=${encodeURIComponent(code)}`;
+    const qs = new URLSearchParams();
+    qs.set(paramName, code);
+    Object.entries(extraParams || {}).forEach(([k, v]) => {
+      if (v !== undefined && v !== null && v !== '') qs.set(k, String(v));
+    });
+    return `${base}?${qs.toString()}`;
   }
   return code;
+}
+
+function buildWallQrUrl() {
+  const extra = {};
+  const fbParams = typeof getCompactCloudLinkParams === 'function' ? getCompactCloudLinkParams() : null;
+  if (fbParams) {
+    extra.fb = encodeQrPayloadObj(fbParams);
+  }
+  // Include compact real teacher roster so external teacher phones NEVER show fake demo teachers
+  const maxEmbedded = fbParams ? 10 : 18;
+  const compactRoster = {
+    i: state.settings.instituteName || '',
+    s: state.settings.shiftStart || '15:00',
+    e: state.settings.shiftEnd || '20:30',
+    a: state.settings.adminPhone || '',
+    t: (state.teachers || []).slice(0, maxEmbedded).map((x) => [x.id, x.name, x.subject || '', x.barcode || ''])
+  };
+  const wEnc = encodeQrPayloadObj(compactRoster);
+  if (wEnc && (!fbParams || wEnc.length <= 750)) {
+    extra.w = wEnc;
+  }
+  return buildDeepLinkUrl('checkin', INSTITUTE_QR_CODE, extra);
+}
+
+function buildTeacherQrUrl(teacher) {
+  const extra = {};
+  const fbParams = typeof getCompactCloudLinkParams === 'function' ? getCompactCloudLinkParams() : null;
+  if (fbParams) {
+    extra.fb = encodeQrPayloadObj(fbParams);
+  }
+  const compactTeacher = {
+    i: state.settings.instituteName || '',
+    s: state.settings.shiftStart || '15:00',
+    e: state.settings.shiftEnd || '20:30',
+    a: state.settings.adminPhone || '',
+    t: [[teacher.id, teacher.name, teacher.subject || '', teacher.barcode || '']]
+  };
+  const wEnc = encodeQrPayloadObj(compactTeacher);
+  if (wEnc) extra.w = wEnc;
+  return buildDeepLinkUrl('checkin', teacher.barcode, extra);
 }
 
 function extractBarcodePayload(rawText) {
@@ -2831,10 +2903,11 @@ function deleteTeacher(teacherId) {
 
 function createQrSvgHtml(text) {
   if (typeof window.qrcode === 'function') {
-    const qr = window.qrcode(0, 'M');
+    const ecLevel = String(text || '').length > 260 ? 'L' : 'M';
+    const qr = window.qrcode(0, ecLevel);
     qr.addData(text);
     qr.make();
-    return qr.createSvgTag({ cellSize: 5, margin: 2 });
+    return qr.createSvgTag({ scalable: true, margin: 2 });
   }
   return `<div style="padding:16px; border:2px solid #0f172a; font-family:monospace; font-size:1.1rem; font-weight:800; letter-spacing:2px;">${escapeHTML(text)}</div>`;
 }
@@ -2842,12 +2915,29 @@ function createQrSvgHtml(text) {
 const INSTITUTE_QR_CODE = 'INSTITUTE-CHECKIN';
 const SELF_TEACHER_KEY = 'institute_self_teacher_id';
 
+function copyWallQrLink() {
+  const url = buildWallQrUrl();
+  if (navigator.clipboard && url.startsWith('http')) {
+    navigator.clipboard.writeText(url)
+      .then(() => showToast('تم نسخ رابط باركود الحائط بنجاح', 'success'))
+      .catch(() => showToast('تعذر النسخ التلقائي', 'error'));
+  } else {
+    showToast('الرابط يعمل عند فتح التطبيق عبر الإنترنت', 'default');
+  }
+}
+
 function openInstituteQrCard() {
-  const qrPayload = buildDeepLinkUrl('checkin', INSTITUTE_QR_CODE);
+  const qrPayload = buildWallQrUrl();
   const qrHtml = createQrSvgHtml(qrPayload);
+  const hasCloud = Boolean(typeof getCompactCloudLinkParams === 'function' && getCompactCloudLinkParams());
+  const statusBanner = hasCloud
+    ? `<div class="kiosk-sync-note ok no-print" style="margin:0 0 10px;">✓ الباركود مربوط سحابياً — عند مسحه من موبايل المدرس تظهر أسماء كادرك الحقيقية وتُرسل سجلات الدخول والخروج لجهاز الإدارة تلقائياً!</div>`
+    : `<div class="kiosk-sync-note warn no-print" style="margin:0 0 10px;">⚠️ <strong>الوضع المحلي:</strong> تم تضمين أسماء مدرسيك (${state.teachers.length}) داخل هذا الباركود حتى لا تظهر أسماء تجريبية للمدرسين. لوصول تسجيلات الدخول والخروج <strong>تلقائياً</strong> إلى جهازك عند مسح المدرس من موبايله، فعّل <button type="button" style="border:none;background:none;color:var(--primary);font-weight:800;text-decoration:underline;cursor:pointer;padding:0;font-family:inherit;" onclick="openCloudSettingsModal()">الربط السحابي (Firebase)</button> ثم أعد طباعة الملصق.</div>`;
+
   openModal(
     'ملصق باركود الحائط (للمدرسين)',
     `
+    ${statusBanner}
     <div class="wall-poster">
       <div class="wall-poster-head">
         <div style="width:60px; height:60px; border-radius:16px; background:rgba(255,255,255,0.18); margin:0 auto 8px; overflow:hidden; display:grid; place-items:center;">
@@ -2863,7 +2953,7 @@ function openInstituteQrCard() {
       </div>
       <div style="padding:10px 14px 16px;">
         <div class="id-card-shift">أوقات الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}</div>
-        <div class="qr-box" style="display:flex; justify-content:center; margin:10px auto; width:fit-content; padding:12px; border:2px solid #0f172a;">${qrHtml}</div>
+        <div class="qr-box" style="display:flex; justify-content:center; margin:10px auto; width:fit-content; max-width:100%; padding:12px; border:2px solid #0f172a;">${qrHtml}</div>
         <div style="font-family:monospace; font-weight:800; font-size:0.92rem; color:#0f172a;">${INSTITUTE_QR_CODE}</div>
         <div class="item-meta" style="margin-top:6px;">ثبّت هذه الورقة عند مدخل المعهد — يمسحها المدرس بكاميرا موبايله عند الدخول والخروج</div>
       </div>
@@ -2872,9 +2962,7 @@ function openInstituteQrCard() {
       <button class="btn btn-primary" onclick="window.print()">طباعة الملصق للحائط</button>
       <button class="btn btn-amber" onclick="openWallCheckinModal()">تجربة شاشة المسح</button>
     </div>
-    <div class="item-meta no-print" style="margin-top:8px; text-align:center;">
-      ملاحظة: عند مسح الباركود يصل إشعار فوري داخل جرس البرنامج (وإشعار واتساب للإدارة والمدرس عند الخروج). لإرسال إشعارات تلقائية بين هواتف منفصلة بالإنترنت يلزم ربط قاعدة بيانات سحابية.
-    </div>
+    <button type="button" class="btn btn-secondary btn-block no-print" style="margin-top:8px;" onclick="copyWallQrLink()">نسخ رابط شاشة المسح للمدرسين</button>
   `
   );
 }
@@ -2882,12 +2970,13 @@ function openInstituteQrCard() {
 function openWallCheckinModal() {
   const today = todayISO();
   const cards = state.teachers.map((t) => {
-    const isIn = state.staffLogs.some((l) => l.teacherId === t.id && l.date === today && !l.checkOut);
+    const openLog = state.staffLogs.find((l) => l.teacherId === t.id && l.date === today && !l.checkOut);
+    const isIn = Boolean(openLog);
     return `
       <button class="teacher-pick-card ${isIn ? 'in-now' : ''}" onclick="processTeacherBarcode('${escapeHTML(t.barcode)}')">
         ${getAvatarHtml(t.photo, t.name, 'id-card-photo')}
         <strong style="font-size:0.86rem; color:var(--text);">${escapeHTML(t.name)}</strong>
-        <span class="item-meta">${escapeHTML(t.subject)}</span>
+        <span class="item-meta">${escapeHTML(t.subject)}${isIn ? ` • دخل ${formatTime12h(openLog.checkIn)}` : ''}</span>
         <span class="badge ${isIn ? 'badge-danger' : 'badge-success'}">${isIn ? 'اضغط لتسجيل الخروج' : 'اضغط لتسجيل الدخول'}</span>
       </button>
     `;
@@ -2908,7 +2997,7 @@ function openWallCheckinModal() {
 function openTeacherQrCard(teacherId) {
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
-  const qrPayload = buildDeepLinkUrl('checkin', t.barcode);
+  const qrPayload = buildTeacherQrUrl(t);
   const qrHtml = createQrSvgHtml(qrPayload);
 
   openModal(
@@ -3016,7 +3105,7 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
       </div>
       <div style="display:flex; flex-direction:column; gap:8px;">
         <button class="btn btn-whatsapp btn-block" onclick="sendTeacherDailyWhatsApp('${openLog.id}')">إرسال ملخص اليوم للمدرس (واتساب)</button>
-        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\nالأستاذ: ${escapeHTML(teacher.name)}\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\nالمدة: ${escapeHTML(mText)}\nطلاب اليوم: ${studentsCount}${studentsNames.length ? '\nأسماء الطلاب: ' + escapeHTML(studentsNames.join('، ')) : ''}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
+        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\\nالأستاذ: ${escapeHTML(teacher.name)}\\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\\nالمدة: ${escapeHTML(mText)}\\nطلاب اليوم: ${studentsCount}${studentsNames.length ? '\\nأسماء الطلاب: ' + escapeHTML(studentsNames.join('، ')) : ''}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
       </div>
       `
     );
@@ -3043,21 +3132,24 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
     pushNotification(`دخول مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)}${lateTxt} • طلاب اليوم: ${inStu.count}${inStu.names.length ? ` (${inStu.names.join('، ')})` : ''}`, 'in');
     if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'in', teacher, { date: today, time: nowTime, studentsCount: inStu.count, studentsNames: inStu.names });
     showToast(`تم تسجيل دخول ${teacher.name} الساعة ${formatTime12h(nowTime)}${lateTxt}`, 'success');
-    if (state.settings.adminPhone) {
-      openModal(
-        'تم تسجيل الدخول ✓',
-        `<div class="official-doc" style="text-align:center;">
-          <div style="display:flex; justify-content:center; margin-bottom:6px;">${getAvatarHtml(teacher.photo, teacher.name, 'id-card-photo')}</div>
-          <h3 style="margin:4px 0;">${escapeHTML(teacher.name)}</h3>
-          <div class="doc-grid" style="margin-top:8px;">
-            <div class="doc-field"><div class="doc-field-label">وقت الدخول</div><div class="doc-field-val" style="color:var(--success)">${formatTime12h(nowTime)}</div></div>
-            <div class="doc-field"><div class="doc-field-label">الحالة</div><div class="doc-field-val">${mIn.lateMinutes > 0 ? `تأخير ${formatMinutesText(mIn.lateMinutes)}` : 'في الوقت'}</div></div>
-          </div>
-          <div class="item-meta">تم تسجيل إشعار داخل البرنامج 🔔</div>
+
+    openModal(
+      'تم تسجيل الدخول ✓',
+      `<div class="official-doc" style="text-align:center;">
+        <div style="display:flex; justify-content:center; margin-bottom:6px;">${getAvatarHtml(teacher.photo, teacher.name, 'id-card-photo')}</div>
+        <h3 style="margin:4px 0;">${escapeHTML(teacher.name)}</h3>
+        <div class="item-meta">${escapeHTML(teacher.subject)} • ${today}</div>
+        <div class="doc-grid" style="margin-top:8px;">
+          <div class="doc-field"><div class="doc-field-label">وقت الدخول</div><div class="doc-field-val" style="color:var(--success)">${formatTime12h(nowTime)}</div></div>
+          <div class="doc-field"><div class="doc-field-label">الحالة</div><div class="doc-field-val">${mIn.lateMinutes > 0 ? `تأخير ${formatMinutesText(mIn.lateMinutes)}` : 'في الوقت'}</div></div>
         </div>
-        <button class="btn btn-whatsapp btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار دخول مدرس - ${escapeHTML(state.settings.instituteName)}\nالأستاذ: ${escapeHTML(teacher.name)} (${escapeHTML(teacher.subject)})\nوقت الدخول: ${formatTime12h(nowTime)}${lateTxt}')">إرسال إشعار الدخول لإدارة المعهد (واتساب)</button>`
-      );
-    }
+        <div class="item-meta" style="margin-top:8px;">تم تسجيل الدخول وإشعار البرنامج بنجاح 🔔</div>
+      </div>
+      <div style="display:flex; flex-direction:column; gap:8px;">
+        ${state.settings.adminPhone ? `<button class="btn btn-whatsapp btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار دخول مدرس - ${escapeHTML(state.settings.instituteName)}\\nالأستاذ: ${escapeHTML(teacher.name)} (${escapeHTML(teacher.subject)})\\nوقت الدخول: ${formatTime12h(nowTime)}${lateTxt}')">إرسال إشعار الدخول لإدارة المعهد (واتساب)</button>` : ''}
+        <button class="btn btn-secondary btn-block" onclick="closeModal()">إغلاق</button>
+      </div>`
+    );
   }
 
   return true;
@@ -3828,31 +3920,478 @@ function initPinLock() {
 }
 
 /* ==========================================================================
-   INITIALIZATION & DEEP-LINK QR CHECK-IN HANDLER
+   DEDICATED WALL QR TEACHER CHECK-IN KIOSK & DEEP-LINK HANDLER
    ========================================================================== */
+const KIOSK_LAST_QR_KEY = 'institute_kiosk_last_qr_v1';
+const KIOSK_DAILY_KEY = 'institute_kiosk_daily_v1';
+
+let wallKioskState = null;
+
+function getKioskDailyStore() {
+  try {
+    const raw = localStorage.getItem(KIOSK_DAILY_KEY);
+    const parsed = raw ? JSON.parse(raw) : {};
+    return parsed && typeof parsed === 'object' ? parsed : {};
+  } catch {
+    return {};
+  }
+}
+
+function saveKioskDailyStore(store) {
+  try {
+    localStorage.setItem(KIOSK_DAILY_KEY, JSON.stringify(store));
+  } catch {}
+}
+
+function getKioskScopeKey(kiosk) {
+  const today = todayISO();
+  const scope = kiosk.fb?.c || kiosk.instituteName || 'default';
+  return `${today}::${scope}`;
+}
+
+function getKioskOpenEntry(kiosk, teacher) {
+  const today = todayISO();
+  // Prefer live cloud openTeachers map if available for today
+  if (kiosk.cloudOpenTeachers && kiosk.cloudOpenDate === today) {
+    const live = kiosk.cloudOpenTeachers[teacher.id];
+    if (live && live.checkIn) return { checkIn: live.checkIn, source: 'cloud' };
+  }
+  const store = getKioskDailyStore();
+  const dayMap = store[getKioskScopeKey(kiosk)] || {};
+  const localRec = dayMap[teacher.id] || dayMap[teacher.barcode];
+  if (localRec && localRec.checkIn && !localRec.checkOut) {
+    return { checkIn: localRec.checkIn, source: 'local' };
+  }
+  return null;
+}
+
+function setKioskLocalEntry(kiosk, teacher, entry) {
+  const store = getKioskDailyStore();
+  const scopeKey = getKioskScopeKey(kiosk);
+  if (!store[scopeKey]) store[scopeKey] = {};
+  store[scopeKey][teacher.id] = entry;
+  if (teacher.barcode) store[scopeKey][teacher.barcode] = entry;
+  // Prune old dates (keep last 7 keys)
+  const keys = Object.keys(store);
+  if (keys.length > 7) {
+    keys.slice(0, keys.length - 7).forEach((k) => delete store[k]);
+  }
+  saveKioskDailyStore(store);
+}
+
+function parseCompactRosterObj(wObj) {
+  if (!wObj || typeof wObj !== 'object') return null;
+  const teachers = Array.isArray(wObj.t)
+    ? wObj.t
+        .filter((row) => Array.isArray(row) && row.length >= 2)
+        .map((row, idx) => ({
+          id: String(row[0] || `t_${idx + 1}`),
+          name: String(row[1] || ''),
+          subject: String(row[2] || ''),
+          barcode: String(row[3] || `TCH-${1001 + idx}`)
+        }))
+    : [];
+  return {
+    instituteName: String(wObj.i || ''),
+    shiftStart: String(wObj.s || '15:00'),
+    shiftEnd: String(wObj.e || '20:30'),
+    adminPhone: String(wObj.a || ''),
+    teachers
+  };
+}
+
+function isThisDeviceAdminForQr(fbParams, compactRoster) {
+  const hasSavedAdminData = Boolean(localStorage.getItem(STORAGE_KEY));
+  if (!hasSavedAdminData) return false;
+
+  const localCloud = typeof getCloudConfig === 'function' ? getCloudConfig() : null;
+  if (fbParams && fbParams.p && localCloud?.enabled && localCloud.projectId === fbParams.p) {
+    return true;
+  }
+  if (compactRoster && compactRoster.teachers?.length) {
+    const localBarcodes = new Set((state.teachers || []).map((t) => `${t.name}::${t.barcode}`));
+    const matches = compactRoster.teachers.some((t) => localBarcodes.has(`${t.name}::${t.barcode}`));
+    if (matches) return true;
+  }
+  if (!fbParams && !compactRoster) {
+    return true;
+  }
+  return false;
+}
+
+function closeWallKiosk() {
+  const overlay = document.getElementById('wall-kiosk-overlay');
+  if (overlay) overlay.hidden = true;
+  wallKioskState = null;
+}
+
+function renderWallKiosk() {
+  const overlay = document.getElementById('wall-kiosk-overlay');
+  const container = document.getElementById('wall-kiosk-content');
+  if (!overlay || !container || !wallKioskState) return;
+  overlay.hidden = false;
+
+  const k = wallKioskState;
+  const hasAdminHere = Boolean(localStorage.getItem(STORAGE_KEY));
+
+  // Case 1: Old printed wall QR scanned on a fresh teacher phone
+  if (k.mode === 'legacy_missing') {
+    container.innerHTML = `
+      <div class="kiosk-hero">
+        <div style="width:54px; height:54px; border-radius:16px; background:rgba(255,255,255,0.18); margin:0 auto 8px; display:grid; place-items:center;">
+          ${defaultGradCapSvg(30)}
+        </div>
+        <h1 class="kiosk-hero-title">بوابة تسجيل حضور الكادر</h1>
+        <div class="kiosk-hero-sub">باركود الحائط يحتاج تحديثاً من جهاز الإدارة</div>
+      </div>
+      <div class="kiosk-result-card">
+        <div style="font-size:2rem; margin-bottom:6px;">⚠️</div>
+        <h2 style="margin:0 0 8px; font-size:1rem; color:var(--text);">ملصق الباركود هذا قديم ولا يحتوي على أسماء مدرسي معهدك</h2>
+        <p class="item-meta" style="font-size:0.84rem; line-height:1.7; margin:0 0 14px;">
+          لتجنب ظهور أسماء تجريبية، يرجى من إدارة المعهد فتح التطبيق بعد التحديث والذهاب إلى:
+          <br/><strong>الكادر ← ملصق باركود الحائط</strong>
+          <br/>ثم طباعة الملصق الجديد (ويُفضّل تفعيل الربط السحابي Firebase لتصل التسجيلات تلقائياً لجهاز الإدارة).
+        </p>
+        <button type="button" class="btn btn-primary btn-block" onclick="window.location.reload()">إعادة المحاولة</button>
+      </div>
+    `;
+    return;
+  }
+
+  const cloudPillHtml = k.cloudLive
+    ? `<span class="kiosk-pill cloud-ok">● متصل بسحابة الإدارة</span>`
+    : k.fb
+      ? `<span class="kiosk-pill cloud-ok">● جاهز للإرسال السحابي</span>`
+      : `<span class="kiosk-pill local-warn">○ وضع محلي / واتساب</span>`;
+
+  const headerHtml = `
+    <div class="kiosk-hero">
+      <div style="width:54px; height:54px; border-radius:16px; background:rgba(255,255,255,0.18); margin:0 auto 8px; display:grid; place-items:center;">
+        ${defaultGradCapSvg(30)}
+      </div>
+      <h1 class="kiosk-hero-title">${escapeHTML(k.instituteName || 'بوابة المعهد')}</h1>
+      <div class="kiosk-hero-sub">تسجيل الدخول والخروج • الدوام: ${formatTime12h(k.shiftStart)} - ${formatTime12h(k.shiftEnd)}</div>
+      <div class="kiosk-status-row">
+        ${cloudPillHtml}
+        <span class="kiosk-pill">${todayISO()}</span>
+      </div>
+    </div>
+  `;
+
+  // Case 2: Result screen after teacher tapped their card
+  if (k.lastResult) {
+    const r = k.lastResult;
+    const isOut = r.action === 'out';
+    const waText = isOut
+      ? `إشعار خروج مدرس - ${k.instituteName}\nالأستاذ: ${r.teacher.name} (${r.teacher.subject})\nالتاريخ: ${r.date}\nالدخول: ${formatTime12h(r.checkIn)} | الخروج: ${formatTime12h(r.checkOut)}\nمدة التواجد: ${r.durationText}`
+      : `إشعار دخول مدرس - ${k.instituteName}\nالأستاذ: ${r.teacher.name} (${r.teacher.subject})\nالتاريخ: ${r.date}\nوقت الدخول: ${formatTime12h(r.checkIn)}`;
+    const waSafe = waText.replace(/\\/g, '\\\\').replace(/'/g, "\\'").replace(/\n/g, '\\n');
+
+    let syncNoteHtml = '';
+    if (r.syncStatus === 'sending') {
+      syncNoteHtml = `<div class="kiosk-sync-note warn">⏳ جاري إرسال السجل إلى جهاز الإدارة عبر السحابة...</div>`;
+    } else if (r.syncStatus === 'sent') {
+      syncNoteHtml = `<div class="kiosk-sync-note ok">☁️ تم إرسال تسجيل ${isOut ? 'الخروج' : 'الدخول'} والإشعار إلى جهاز الإدارة بنجاح ✓</div>`;
+    } else if (r.syncStatus === 'error') {
+      syncNoteHtml = `<div class="kiosk-sync-note err">⚠️ تم الحفظ على هاتفك، لكن تعذر الإرسال السحابي (${escapeHTML(r.syncError || 'تحقق من الإنترنت')}). يمكنك الإرسال بالواتساب أدناه.</div>`;
+    } else {
+      syncNoteHtml = `<div class="kiosk-sync-note warn">تم تسجيل الوقت على هاتفك.${k.adminPhone ? ' اضغط الزر الأخضر أدناه لإرسال الإشعار للإدارة عبر واتساب.' : ' لتسجيل الحضور تلقائياً على جهاز الإدارة، يُرجى تفعيل الربط السحابي (Firebase) في جهاز الإدارة.'}</div>`;
+    }
+
+    container.innerHTML = `
+      ${headerHtml}
+      <div class="kiosk-result-card">
+        <div class="kiosk-result-badge ${isOut ? 'out' : 'in'}">
+          ${isOut ? '✓ تم تسجيل الخروج بنجاح' : '✓ تم تسجيل الدخول بنجاح'}
+        </div>
+        <div style="display:flex; justify-content:center; margin:4px 0 8px;">
+          ${getAvatarHtml('', r.teacher.name, 'id-card-photo')}
+        </div>
+        <h2 style="margin:0; font-size:1.15rem;">${escapeHTML(r.teacher.name)}</h2>
+        <div class="item-meta" style="margin-bottom:10px;">${escapeHTML(r.teacher.subject)} • ${escapeHTML(r.date)}</div>
+
+        <div class="doc-grid">
+          <div class="doc-field">
+            <div class="doc-field-label">وقت الدخول</div>
+            <div class="doc-field-val" style="color:var(--success)">${formatTime12h(r.checkIn)}</div>
+          </div>
+          <div class="doc-field">
+            <div class="doc-field-label">وقت الخروج</div>
+            <div class="doc-field-val" style="color:var(--danger)">${r.checkOut ? formatTime12h(r.checkOut) : 'متواجد الآن'}</div>
+          </div>
+          ${isOut ? `<div class="doc-field full"><div class="doc-field-label">مدة التواجد بالمعهد</div><div class="doc-field-val">${escapeHTML(r.durationText)}</div></div>` : ''}
+        </div>
+
+        ${syncNoteHtml}
+
+        <div style="display:flex; flex-direction:column; gap:8px; margin-top:12px;">
+          ${k.adminPhone ? `<button type="button" class="btn btn-whatsapp btn-block" onclick="openWhatsApp('${escapeHTML(k.adminPhone)}', '${waSafe}')">إرسال إشعار ${isOut ? 'الخروج' : 'الدخول'} للإدارة (واتساب)</button>` : ''}
+          <button type="button" class="btn btn-secondary btn-block" onclick="wallKioskState.lastResult = null; renderWallKiosk()">العودة لقائمة المدرسين</button>
+        </div>
+      </div>
+    `;
+    return;
+  }
+
+  // Case 3: Teacher selection grid
+  const loadingHtml = k.loadingCloud
+    ? `<div class="kiosk-sync-note warn" style="margin:0;">⏳ جاري تحديث قائمة المدرسين وحالة الدوام من سحابة المعهد...</div>`
+    : '';
+
+  const savedSelfCode = localStorage.getItem(SELF_TEACHER_KEY) || '';
+  const pinnedTeacher = k.teachers.find((t) => t.barcode && t.barcode.toLowerCase() === savedSelfCode.toLowerCase());
+
+  let pinnedHtml = '';
+  if (pinnedTeacher) {
+    const openRec = getKioskOpenEntry(k, pinnedTeacher);
+    const isIn = Boolean(openRec);
+    pinnedHtml = `
+      <div class="kiosk-pinned-box">
+        <div class="item-meta" style="font-weight:800; color:var(--primary); margin-bottom:8px;">⭐ بطاقتك السريعة</div>
+        <div style="display:flex; align-items:center; justify-content:space-between; gap:10px;">
+          <div style="display:flex; align-items:center; gap:10px; min-width:0;">
+            ${getAvatarHtml('', pinnedTeacher.name, 'avatar-circle')}
+            <div style="min-width:0;">
+              <div style="font-weight:800; font-size:0.95rem;">${escapeHTML(pinnedTeacher.name)}</div>
+              <div class="item-meta">${escapeHTML(pinnedTeacher.subject)}${isIn ? ` • دخل ${formatTime12h(openRec.checkIn)}` : ''}</div>
+            </div>
+          </div>
+          <button type="button" class="btn ${isIn ? 'btn-danger' : 'btn-primary'}" onclick="handleKioskTeacherSelect('${escapeHTML(pinnedTeacher.id)}')">
+            ${isIn ? 'تسجيل خروج' : 'تسجيل دخول'}
+          </button>
+        </div>
+      </div>
+    `;
+  }
+
+  const cardsHtml = k.teachers.map((t) => {
+    const openRec = getKioskOpenEntry(k, t);
+    const isIn = Boolean(openRec);
+    return `
+      <button type="button" class="teacher-pick-card ${isIn ? 'in-now' : ''}" onclick="handleKioskTeacherSelect('${escapeHTML(t.id)}')">
+        ${getAvatarHtml('', t.name, 'id-card-photo')}
+        <strong style="font-size:0.88rem; color:var(--text);">${escapeHTML(t.name)}</strong>
+        <span class="item-meta">${escapeHTML(t.subject)}${isIn ? ` • دخل ${formatTime12h(openRec.checkIn)}` : ''}</span>
+        <span class="badge ${isIn ? 'badge-danger' : 'badge-success'}">${isIn ? 'اضغط لتسجيل الخروج' : 'اضغط لتسجيل الدخول'}</span>
+      </button>
+    `;
+  }).join('');
+
+  container.innerHTML = `
+    ${headerHtml}
+    ${loadingHtml}
+    ${pinnedHtml}
+    <div class="card" style="margin:0;">
+      <div style="text-align:center; margin-bottom:8px;">
+        <strong style="font-size:0.94rem; color:var(--text);">اختر اسمك لتسجيل الدخول أو الخروج</strong>
+        <div class="item-meta">يُحسب الوقت تلقائياً عند الضغط على بطاقتك</div>
+      </div>
+      <div class="teacher-pick-grid">
+        ${cardsHtml || '<div class="empty-state" style="grid-column:1/-1;">لم يتم العثور على أسماء مدرسين. تأكد من إضافة المدرسين في جهاز الإدارة وإعادة طباعة الملصق.</div>'}
+      </div>
+    </div>
+    ${hasAdminHere ? `<div class="kiosk-footer-actions"><button type="button" class="btn btn-sm btn-secondary" onclick="closeWallKiosk()">فتح لوحة الإدارة</button></div>` : ''}
+  `;
+}
+
+async function handleKioskTeacherSelect(teacherId, forcedAction = null) {
+  if (!wallKioskState) return;
+  const k = wallKioskState;
+  const teacher = k.teachers.find((t) => t.id === teacherId || String(t.barcode).toLowerCase() === String(teacherId).toLowerCase());
+  if (!teacher) {
+    showToast('لم يتم العثور على بيانات المدرس', 'error');
+    return;
+  }
+
+  localStorage.setItem(SELF_TEACHER_KEY, teacher.barcode || teacher.id);
+  const today = todayISO();
+  const nowTime = new Date().toTimeString().slice(0, 5);
+  const openRec = getKioskOpenEntry(k, teacher);
+  const action = forcedAction || (openRec ? 'out' : 'in');
+
+  let checkInTime = nowTime;
+  let checkOutTime = null;
+  let workedMinutes = 0;
+
+  if (action === 'out') {
+    checkInTime = openRec?.checkIn || nowTime;
+    checkOutTime = nowTime;
+    workedMinutes = calcWorkedMinutes(checkInTime, checkOutTime);
+    setKioskLocalEntry(k, teacher, { checkIn: checkInTime, checkOut: checkOutTime });
+    if (k.cloudOpenTeachers && k.cloudOpenTeachers[teacher.id]) {
+      delete k.cloudOpenTeachers[teacher.id];
+    }
+  } else {
+    checkInTime = nowTime;
+    checkOutTime = null;
+    setKioskLocalEntry(k, teacher, { checkIn: checkInTime, checkOut: null });
+    if (k.cloudOpenTeachers) {
+      k.cloudOpenTeachers[teacher.id] = { checkIn: checkInTime };
+      k.cloudOpenDate = today;
+    }
+  }
+
+  playNotifChime();
+  k.lastResult = {
+    action,
+    teacher,
+    date: today,
+    checkIn: checkInTime,
+    checkOut: checkOutTime,
+    workedMinutes,
+    durationText: checkOutTime ? formatMinutesText(workedMinutes) : 'متواجد الآن',
+    syncStatus: k.fb ? 'sending' : 'local',
+    syncError: ''
+  };
+  renderWallKiosk();
+
+  if (k.fb && typeof publishKioskCloudCheckin === 'function') {
+    const res = await publishKioskCloudCheckin(k.fb, 'teacher', action, teacher, {
+      date: today,
+      time: nowTime,
+      workedMinutes
+    });
+    if (wallKioskState && wallKioskState.lastResult) {
+      wallKioskState.lastResult.syncStatus = res.ok ? 'sent' : 'error';
+      wallKioskState.lastResult.syncError = res.error || '';
+      renderWallKiosk();
+    }
+    if (res.ok) {
+      showToast(`تم تسجيل ${action === 'out' ? 'خروج' : 'دخول'} ${teacher.name} وإرساله للإدارة`, 'success');
+    } else {
+      showToast(`تعذر الإرسال السحابي: ${res.error || 'خطأ في الاتصال'}`, 'error');
+    }
+  } else {
+    showToast(`تم تسجيل ${action === 'out' ? 'خروج' : 'دخول'} ${teacher.name} الساعة ${formatTime12h(nowTime)}`, 'success');
+  }
+}
+
+async function openWallKioskView({ fbParams, compactRoster, autoTeacherCode = null }) {
+  // Hide PIN lock overlay while in teacher wall kiosk mode
+  const pinOverlay = document.getElementById('pin-lock-overlay');
+  if (pinOverlay) pinOverlay.hidden = true;
+
+  wallKioskState = {
+    mode: 'kiosk',
+    fb: fbParams || null,
+    cloudLive: false,
+    loadingCloud: Boolean(fbParams),
+    instituteName: compactRoster?.instituteName || 'بوابة المعهد',
+    shiftStart: compactRoster?.shiftStart || '15:00',
+    shiftEnd: compactRoster?.shiftEnd || '20:30',
+    adminPhone: compactRoster?.adminPhone || '',
+    teachers: compactRoster?.teachers ? [...compactRoster.teachers] : [],
+    cloudOpenTeachers: null,
+    cloudOpenDate: null,
+    lastResult: null
+  };
+  renderWallKiosk();
+
+  if (fbParams && typeof fetchKioskPublicRoster === 'function') {
+    const res = await fetchKioskPublicRoster(fbParams);
+    if (wallKioskState) {
+      wallKioskState.loadingCloud = false;
+      if (res.ok && res.data) {
+        wallKioskState.cloudLive = true;
+        if (res.data.instituteName) wallKioskState.instituteName = res.data.instituteName;
+        if (res.data.shiftStart) wallKioskState.shiftStart = res.data.shiftStart;
+        if (res.data.shiftEnd) wallKioskState.shiftEnd = res.data.shiftEnd;
+        if (res.data.adminPhone !== undefined) wallKioskState.adminPhone = res.data.adminPhone;
+        if (Array.isArray(res.data.teachers) && res.data.teachers.length > 0) {
+          wallKioskState.teachers = res.data.teachers;
+        }
+        if (res.data.openTeachers && res.data.today === todayISO()) {
+          wallKioskState.cloudOpenTeachers = { ...res.data.openTeachers };
+          wallKioskState.cloudOpenDate = res.data.today;
+        }
+      }
+      renderWallKiosk();
+    }
+  }
+
+  // If teacher scanned their personal QR card, automatically process check-in/out for them
+  if (autoTeacherCode && wallKioskState && wallKioskState.teachers.length) {
+    const target = wallKioskState.teachers.find(
+      (t) => String(t.barcode || '').toLowerCase() === String(autoTeacherCode).toLowerCase()
+    );
+    if (target) {
+      await handleKioskTeacherSelect(target.id);
+    }
+  }
+}
+
 function handleUrlCheckin() {
   try {
     const params = new URLSearchParams(window.location.search);
     const teacherCode = params.get('checkin');
     const studentCode = params.get('student_checkin');
+    const fbRaw = params.get('fb');
+    const wRaw = params.get('w');
+
     if (teacherCode) {
-      window.history.replaceState({}, document.title, window.location.pathname);
-      setTimeout(() => {
-        switchView('staff');
-        if (teacherCode.toUpperCase() === INSTITUTE_QR_CODE) {
-          openWallCheckinModal();
-        } else {
-          processTeacherBarcode(teacherCode);
-        }
-      }, 250);
+      let fbParams = fbRaw ? decodeQrPayloadObj(fbRaw) : null;
+      let compactRoster = wRaw ? parseCompactRosterObj(decodeQrPayloadObj(wRaw)) : null;
+
+      // Remember latest valid wall QR payload on teacher phone for convenience
+      if (fbParams || compactRoster) {
+        try {
+          localStorage.setItem(KIOSK_LAST_QR_KEY, JSON.stringify({ fb: fbParams, w: compactRoster, savedAt: Date.now() }));
+        } catch {}
+      }
+
+      const isWallCode = teacherCode.toUpperCase() === INSTITUTE_QR_CODE;
+      const isAdminDevice = isThisDeviceAdminForQr(fbParams, compactRoster);
+
+      if (isAdminDevice) {
+        window.history.replaceState({}, document.title, window.location.pathname);
+        setTimeout(() => {
+          switchView('staff');
+          if (isWallCode) {
+            openWallCheckinModal();
+          } else {
+            processTeacherBarcode(teacherCode);
+          }
+        }, 250);
+        return 'admin';
+      }
+
+      // External teacher phone scanning QR!
+      if (!fbParams && !compactRoster) {
+        // Check if this phone previously scanned an updated QR
+        try {
+          const cached = JSON.parse(localStorage.getItem(KIOSK_LAST_QR_KEY) || 'null');
+          if (cached && (cached.fb || cached.w)) {
+            fbParams = cached.fb || null;
+            compactRoster = cached.w || null;
+          }
+        } catch {}
+      }
+
+      if (!fbParams && (!compactRoster || !compactRoster.teachers?.length)) {
+        // Old wall QR on a fresh teacher phone: NEVER show fake demo teachers!
+        wallKioskState = { mode: 'legacy_missing' };
+        renderWallKiosk();
+        return 'kiosk';
+      }
+
+      openWallKioskView({
+        fbParams,
+        compactRoster,
+        autoTeacherCode: isWallCode ? null : teacherCode
+      });
+      return 'kiosk';
     } else if (studentCode) {
       window.history.replaceState({}, document.title, window.location.pathname);
       setTimeout(() => {
         switchView('attendance');
         processStudentBarcode(studentCode);
       }, 250);
+      return 'admin';
     }
-  } catch {}
+  } catch (err) {
+    console.error('handleUrlCheckin error:', err);
+  }
+  return '';
 }
 
 document.addEventListener('DOMContentLoaded', () => {
@@ -3870,16 +4409,22 @@ document.addEventListener('DOMContentLoaded', () => {
   });
 
   if ('serviceWorker' in navigator) {
+    const hadController = Boolean(navigator.serviceWorker.controller);
     navigator.serviceWorker.register('./sw.js').then((reg) => {
       reg.update().catch(() => {});
     }).catch(() => {});
     navigator.serviceWorker.addEventListener('controllerchange', () => {
-      window.location.reload();
+      // Never reload on first-time SW claim or while teacher kiosk is open
+      if (hadController && !wallKioskState) {
+        window.location.reload();
+      }
     });
   }
 
-  initPinLock();
-  renderCurrentView();
-  if (typeof initCloudSync === 'function') initCloudSync();
-  handleUrlCheckin();
+  const urlMode = handleUrlCheckin();
+  if (urlMode !== 'kiosk') {
+    initPinLock();
+    renderCurrentView();
+    if (typeof initCloudSync === 'function') initCloudSync();
+  }
 });

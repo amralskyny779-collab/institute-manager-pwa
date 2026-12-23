@@ -37,6 +37,12 @@ service cloud.firestore {
       // قراءة ومزامنة بيانات المعهد للإدارة المسجّلة فقط
       allow read, write: if request.auth != null;
 
+      // قائمة أسماء المدرسين لشاشة باركود الحائط (بدون بيانات مالية أو طلاب)
+      match /public/roster {
+        allow read: if true;
+        allow write: if request.auth != null;
+      }
+
       // أحداث تسجيل الدخول والخروج عبر باركود الحائط
       match /checkins/{eventId} {
         allow read: if request.auth != null;

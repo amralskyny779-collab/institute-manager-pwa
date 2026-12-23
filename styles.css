@@ -1440,3 +1440,172 @@ html, body {
   background: var(--primary);
   color: #ffffff;
 }
+
+/* Responsive QR SVG sizing for wall poster & cards */
+.qr-box svg {
+  width: 196px;
+  max-width: 100%;
+  height: auto;
+  display: block;
+}
+
+.wall-poster .qr-box svg {
+  width: 230px;
+  max-width: 100%;
+  height: auto;
+}
+
+/* Dedicated Wall QR Teacher Check-in Kiosk Overlay */
+.kiosk-overlay {
+  position: fixed;
+  inset: 0;
+  z-index: 95;
+  background: var(--bg);
+  overflow-y: auto;
+  -webkit-overflow-scrolling: touch;
+}
+
+.kiosk-overlay[hidden] {
+  display: none;
+}
+
+.kiosk-shell {
+  max-width: 540px;
+  min-height: 100dvh;
+  margin: 0 auto;
+  padding: 16px 14px 36px;
+  display: flex;
+  flex-direction: column;
+  gap: 12px;
+}
+
+.kiosk-hero {
+  background: linear-gradient(135deg, #0f766e 0%, #0d9488 100%);
+  color: #ffffff;
+  border-radius: 20px;
+  padding: 18px 16px;
+  text-align: center;
+  box-shadow: var(--shadow-md);
+}
+
+.kiosk-hero-title {
+  margin: 0;
+  font-size: 1.15rem;
+  font-weight: 800;
+}
+
+.kiosk-hero-sub {
+  font-size: 0.78rem;
+  opacity: 0.92;
+  margin-top: 4px;
+}
+
+.kiosk-status-row {
+  display: flex;
+  align-items: center;
+  justify-content: center;
+  gap: 8px;
+  flex-wrap: wrap;
+  margin-top: 10px;
+}
+
+.kiosk-pill {
+  display: inline-flex;
+  align-items: center;
+  gap: 5px;
+  padding: 3px 10px;
+  border-radius: 999px;
+  font-size: 0.72rem;
+  font-weight: 800;
+  background: rgba(255, 255, 255, 0.18);
+  color: #ffffff;
+}
+
+.kiosk-pill.cloud-ok {
+  background: #dcfce7;
+  color: #166534;
+}
+
+.kiosk-pill.local-warn {
+  background: #fef3c7;
+  color: #92400e;
+}
+
+.kiosk-pinned-box {
+  background: #ffffff;
+  border: 2px solid var(--primary);
+  border-radius: 16px;
+  padding: 12px;
+  box-shadow: var(--shadow-sm);
+}
+
+.kiosk-result-card {
+  background: #ffffff;
+  border: 2px solid var(--primary);
+  border-radius: 20px;
+  padding: 18px 14px;
+  text-align: center;
+  box-shadow: var(--shadow-md);
+}
+
+.kiosk-result-badge {
+  display: inline-flex;
+  align-items: center;
+  justify-content: center;
+  gap: 6px;
+  padding: 6px 16px;
+  border-radius: 999px;
+  font-size: 0.92rem;
+  font-weight: 800;
+  margin-bottom: 10px;
+}
+
+.kiosk-result-badge.in {
+  background: var(--success-soft);
+  color: var(--success);
+}
+
+.kiosk-result-badge.out {
+  background: var(--danger-soft);
+  color: var(--danger);
+}
+
+.kiosk-sync-note {
+  margin-top: 10px;
+  padding: 10px 12px;
+  border-radius: 12px;
+  font-size: 0.78rem;
+  font-weight: 700;
+  text-align: center;
+}
+
+.kiosk-sync-note.ok {
+  background: #f0fdf4;
+  border: 1px solid #86efac;
+  color: #166534;
+}
+
+.kiosk-sync-note.warn {
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  color: #92400e;
+}
+
+.kiosk-sync-note.err {
+  background: #fef2f2;
+  border: 1px solid #fca5a5;
+  color: #991b1b;
+}
+
+.kiosk-footer-actions {
+  margin-top: auto;
+  padding-top: 8px;
+  text-align: center;
+}
+
+@media print {
+  .kiosk-overlay {
+    display: none !important;
+  }
+}
+
