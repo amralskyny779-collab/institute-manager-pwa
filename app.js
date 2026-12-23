@@ -485,6 +485,7 @@ function loadState() {
 
 function saveState() {
   localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+  if (typeof scheduleCloudPush === 'function') scheduleCloudPush();
 }
 
 // Toast
@@ -774,6 +775,7 @@ function renderHeader() {
   const shiftStr = `الدوام: ${formatTime12h(state.settings.shiftStart)} - ${formatTime12h(state.settings.shiftEnd)}`;
   document.getElementById('header-date').textContent = `${state.settings.academicYearName || ''} • ${shiftStr}`;
   updateNotifBadge();
+  if (typeof updateCloudBadgeUI === 'function') updateCloudBadgeUI();
 }
 
 function renderCurrentView() {
@@ -1654,6 +1656,7 @@ function processStudentBarcode(code) {
 
   const dur = rec.checkOut ? calcDurationText(rec.checkIn, rec.checkOut) : 'متواجد بالمعهد';
   pushNotification(action === 'checkOut' ? `خروج طالب: ${s.name}` : `دخول طالب: ${s.name}`, `الساعة ${formatTime12h(nowTime)} • ${dur}`, action === 'checkOut' ? 'out' : 'in');
+  if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('student', action === 'checkOut' ? 'out' : 'in', s, { date: today, time: nowTime });
   showToast(
     action === 'checkOut'
       ? `تم تسجيل خروج الطالب ${s.name} الساعة ${formatTime12h(nowTime)}`
@@ -2696,6 +2699,7 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
     saveState();
     renderCurrentView();
     pushNotification(`خروج مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)} • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${studentsCount}`, 'out');
+    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'out', teacher, { date: today, time: nowTime, studentsCount, workedMinutes: m.workedMinutes });
     showToast(`تم تسجيل خروج ${teacher.name} الساعة ${formatTime12h(nowTime)} • الطلاب: ${studentsCount}`, 'success');
 
     const mText = formatMinutesText(m.workedMinutes);
@@ -2739,6 +2743,7 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
     renderCurrentView();
     const lateTxt = mIn.lateMinutes > 0 ? ` (تأخير ${formatMinutesText(mIn.lateMinutes)})` : '';
     pushNotification(`دخول مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)}${lateTxt} • المادة: ${teacher.subject}`, 'in');
+    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'in', teacher, { date: today, time: nowTime, studentsCount: getTeacherDailyStudents(teacher.id, today) });
     showToast(`تم تسجيل دخول ${teacher.name} الساعة ${formatTime12h(nowTime)}${lateTxt}`, 'success');
     if (state.settings.adminPhone) {
       openModal(
@@ -3375,6 +3380,7 @@ function openSettingsModal() {
 
     <hr style="border:none; border-top:1px solid var(--border); margin:16px 0;" />
     <div style="display:flex; flex-direction:column; gap:8px;">
+      <button class="btn btn-primary btn-block" onclick="openCloudSettingsModal()">☁ الربط السحابي والمزامنة (Firebase)</button>
       <button class="btn btn-secondary btn-block" onclick="exportBackup()">تصدير نسخة احتياطية (JSON)</button>
       <label class="btn btn-secondary btn-block" style="cursor:pointer;">
         استيراد نسخة احتياطية
@@ -3574,5 +3580,6 @@ document.addEventListener('DOMContentLoaded', () => {
 
   initPinLock();
   renderCurrentView();
+  if (typeof initCloudSync === 'function') initCloudSync();
   handleUrlCheckin();
 });

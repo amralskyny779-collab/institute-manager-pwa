@@ -14,7 +14,7 @@
   <link rel="preconnect" href="https://fonts.googleapis.com" />
   <link rel="preconnect" href="https://fonts.gstatic.com" crossorigin />
   <link href="https://fonts.googleapis.com/css2?family=Cairo:wght@400;500;600;700;800&display=swap" rel="stylesheet" />
-  <link rel="stylesheet" href="./styles.css?v=6" />
+  <link rel="stylesheet" href="./styles.css?v=7" />
 </head>
 <body>
   <div class="app-shell">
@@ -29,7 +29,10 @@
         </div>
         <div>
           <h1 id="header-institute-name" class="header-title">معهد النخبة للتدريس</h1>
-          <span id="header-date" class="header-subtitle">نظام الإدارة الشامل</span>
+          <div style="display:flex; align-items:center; gap:6px; overflow:hidden;">
+            <span id="header-date" class="header-subtitle">نظام الإدارة الشامل</span>
+            <button id="cloud-status-pill" type="button" class="cloud-pill cloud-off" onclick="openCloudSettingsModal()" title="إعدادات المزامنة السحابية">○ محلي فقط</button>
+          </div>
         </div>
       </div>
       <div class="header-actions">
@@ -144,6 +147,7 @@
   <!-- QR Libraries (with graceful offline fallback in app.js) -->
   <script src="https://cdn.jsdelivr.net/npm/qrcode-generator@1.4.4/qrcode.min.js"></script>
   <script src="https://unpkg.com/html5-qrcode@2.3.8/html5-qrcode.min.js"></script>
-  <script src="./app.js?v=6"></script>
+  <script src="./cloud-sync.js?v=7"></script>
+  <script src="./app.js?v=7"></script>
 </body>
 </html>

@@ -1249,3 +1249,38 @@ html, body {
   transform: scale(0.97);
 }
 
+/* Cloud Sync Status Pill */
+.cloud-pill {
+  border: 1px solid var(--border);
+  border-radius: 999px;
+  padding: 1px 7px;
+  font-family: inherit;
+  font-size: 0.63rem;
+  font-weight: 800;
+  white-space: nowrap;
+  cursor: pointer;
+  flex-shrink: 0;
+  background: var(--surface-muted);
+  color: var(--text-muted);
+}
+
+.cloud-pill.cloud-online {
+  background: #dcfce7;
+  border-color: #86efac;
+  color: #166534;
+}
+
+.cloud-pill.cloud-connecting {
+  background: #fef3c7;
+  border-color: #fcd34d;
+  color: #92400e;
+}
+
+.cloud-pill.cloud-error,
+.cloud-pill.cloud-auth_needed {
+  background: #fee2e2;
+  border-color: #fca5a5;
+  color: #991b1b;
+}
+
+
