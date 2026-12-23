@@ -1159,3 +1159,93 @@ html, body {
 }
 
 .qr-mini svg { width: 100%; height: auto; display: block; }
+
+/* Notification Bell & Badge */
+.notif-btn {
+  position: relative;
+}
+
+.notif-badge {
+  position: absolute;
+  top: -3px;
+  right: -3px;
+  min-width: 18px;
+  height: 18px;
+  padding: 0 4px;
+  border-radius: 999px;
+  background: var(--danger);
+  color: #ffffff;
+  font-size: 0.65rem;
+  font-weight: 800;
+  display: grid;
+  place-items: center;
+  border: 2px solid var(--surface);
+}
+
+.notif-badge[hidden] {
+  display: none;
+}
+
+/* Wall QR Poster & Photo Teacher Picker */
+.wall-poster {
+  border: 3px solid var(--primary);
+  border-radius: 20px;
+  overflow: hidden;
+  background: #ffffff;
+  text-align: center;
+  margin-bottom: 12px;
+}
+
+.wall-poster-head {
+  background: linear-gradient(135deg, #0f766e, #0d9488);
+  color: #ffffff;
+  padding: 18px 14px;
+}
+
+.wall-poster-steps {
+  display: grid;
+  grid-template-columns: repeat(3, 1fr);
+  gap: 6px;
+  margin: 12px 12px 6px;
+  font-size: 0.72rem;
+  font-weight: 700;
+}
+
+.wall-step {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 10px;
+  padding: 7px 4px;
+  color: var(--primary-text);
+}
+
+.teacher-pick-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 10px;
+  margin-top: 8px;
+}
+
+.teacher-pick-card {
+  border: 2px solid var(--border);
+  border-radius: 14px;
+  background: var(--surface);
+  padding: 12px 8px;
+  text-align: center;
+  cursor: pointer;
+  display: flex;
+  flex-direction: column;
+  align-items: center;
+  gap: 6px;
+  font-family: inherit;
+}
+
+.teacher-pick-card.in-now {
+  border-color: var(--success);
+  background: #f0fdf4;
+}
+
+.teacher-pick-card:active {
+  transform: scale(0.97);
+}
+
