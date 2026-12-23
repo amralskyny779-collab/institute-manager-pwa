@@ -193,17 +193,24 @@ function buildWallQrUrl() {
   if (fbParams) {
     extra.fb = encodeQrPayloadObj(fbParams);
   }
-  // Include compact real teacher roster so external teacher phones NEVER show fake demo teachers
-  const maxEmbedded = fbParams ? 10 : 18;
-  const compactRoster = {
+  // Always include real institute name & teachers dynamically fitted to QR capacity (NEVER drop to empty!)
+  const allTeachers = (state.teachers || []).map((x) => [x.id, x.name, x.subject || '', x.barcode || '']);
+  const maxWLen = fbParams ? 1200 : 1450;
+  let fitted = allTeachers.slice(0, 24);
+  let compactRoster = {
     i: state.settings.instituteName || '',
     s: state.settings.shiftStart || '15:00',
     e: state.settings.shiftEnd || '20:30',
     a: state.settings.adminPhone || '',
-    t: (state.teachers || []).slice(0, maxEmbedded).map((x) => [x.id, x.name, x.subject || '', x.barcode || ''])
+    t: fitted
   };
-  const wEnc = encodeQrPayloadObj(compactRoster);
-  if (wEnc && (!fbParams || wEnc.length <= 750)) {
+  let wEnc = encodeQrPayloadObj(compactRoster);
+  while (wEnc.length > maxWLen && fitted.length > 1) {
+    fitted = fitted.slice(0, fitted.length - 1);
+    compactRoster.t = fitted;
+    wEnc = encodeQrPayloadObj(compactRoster);
+  }
+  if (wEnc) {
     extra.w = wEnc;
   }
   return buildDeepLinkUrl('checkin', INSTITUTE_QR_CODE, extra);
@@ -2927,6 +2934,9 @@ function copyWallQrLink() {
 }
 
 function openInstituteQrCard() {
+  if (typeof syncPublicRosterToCloud === 'function' && typeof getCloudConfig === 'function') {
+    syncPublicRosterToCloud(getCloudConfig());
+  }
   const qrPayload = buildWallQrUrl();
   const qrHtml = createQrSvgHtml(qrPayload);
   const hasCloud = Boolean(typeof getCompactCloudLinkParams === 'function' && getCompactCloudLinkParams());
@@ -4177,6 +4187,21 @@ function renderWallKiosk() {
     `;
   }).join('');
 
+  let emptyFallbackHtml = '';
+  if (!cardsHtml) {
+    if (k.loadingCloud) {
+      emptyFallbackHtml = '<div class="empty-state" style="grid-column:1/-1;">⏳ جاري تحميل أسماء المدرسين من سحابة المعهد...</div>';
+    } else if (k.cloudErrorReason === 'permission-denied') {
+      emptyFallbackHtml = '<div class="empty-state" style="grid-column:1/-1;">تعذر قراءة قائمة المدرسين من السحابة بسبب قواعد الحماية.<br/>من جهاز الإدارة: افتح <strong>الإعدادات ← الربط السحابي</strong>، انسخ قواعد الحماية المحدّثة إلى Firestore Rules، ثم أعد طباعة ملصق الحائط.</div>';
+    } else if (k.cloudErrorReason === 'not_found') {
+      emptyFallbackHtml = '<div class="empty-state" style="grid-column:1/-1;">لم تُرفع قائمة المدرسين إلى السحابة بعد.<br/>من جهاز الإدارة: اضغط <strong>↑ رفع البيانات للسحابة</strong> ثم أعد المحاولة.</div>';
+    } else if (k.cloudErrorReason === 'timeout' || k.cloudErrorReason === 'network_error') {
+      emptyFallbackHtml = '<div class="empty-state" style="grid-column:1/-1;">تعذر الاتصال بالسحابة حالياً — تحقق من الإنترنت وأعد المحاولة.<br/><button type="button" class="btn btn-sm btn-primary" style="margin-top:8px;" onclick="window.location.reload()">إعادة المحاولة</button></div>';
+    } else {
+      emptyFallbackHtml = '<div class="empty-state" style="grid-column:1/-1;">لم يتم العثور على أسماء مدرسين. تأكد من إضافة المدرسين في جهاز الإدارة وإعادة طباعة الملصق.</div>';
+    }
+  }
+
   container.innerHTML = `
     ${headerHtml}
     ${loadingHtml}
@@ -4187,7 +4212,7 @@ function renderWallKiosk() {
         <div class="item-meta">يُحسب الوقت تلقائياً عند الضغط على بطاقتك</div>
       </div>
       <div class="teacher-pick-grid">
-        ${cardsHtml || '<div class="empty-state" style="grid-column:1/-1;">لم يتم العثور على أسماء مدرسين. تأكد من إضافة المدرسين في جهاز الإدارة وإعادة طباعة الملصق.</div>'}
+        ${cardsHtml || emptyFallbackHtml}
       </div>
     </div>
     ${hasAdminHere ? `<div class="kiosk-footer-actions"><button type="button" class="btn btn-sm btn-secondary" onclick="closeWallKiosk()">فتح لوحة الإدارة</button></div>` : ''}
@@ -4276,6 +4301,7 @@ async function openWallKioskView({ fbParams, compactRoster, autoTeacherCode = nu
     fb: fbParams || null,
     cloudLive: false,
     loadingCloud: Boolean(fbParams),
+    cloudErrorReason: '',
     instituteName: compactRoster?.instituteName || 'بوابة المعهد',
     shiftStart: compactRoster?.shiftStart || '15:00',
     shiftEnd: compactRoster?.shiftEnd || '20:30',
@@ -4293,6 +4319,7 @@ async function openWallKioskView({ fbParams, compactRoster, autoTeacherCode = nu
       wallKioskState.loadingCloud = false;
       if (res.ok && res.data) {
         wallKioskState.cloudLive = true;
+        wallKioskState.cloudErrorReason = '';
         if (res.data.instituteName) wallKioskState.instituteName = res.data.instituteName;
         if (res.data.shiftStart) wallKioskState.shiftStart = res.data.shiftStart;
         if (res.data.shiftEnd) wallKioskState.shiftEnd = res.data.shiftEnd;
@@ -4304,6 +4331,8 @@ async function openWallKioskView({ fbParams, compactRoster, autoTeacherCode = nu
           wallKioskState.cloudOpenTeachers = { ...res.data.openTeachers };
           wallKioskState.cloudOpenDate = res.data.today;
         }
+      } else {
+        wallKioskState.cloudErrorReason = res.reason || 'network_error';
       }
       renderWallKiosk();
     }

@@ -156,104 +156,183 @@ function getCompactCloudLinkParams() {
   return {
     p: cfg.projectId.trim(),
     k: cfg.apiKey.trim(),
-    c: sanitizeCode(cfg.instituteCode),
-    d: (cfg.authDomain || `${cfg.projectId.trim()}.firebaseapp.com`).trim(),
-    a: (cfg.appId || '').trim()
+    c: sanitizeCode(cfg.instituteCode)
   };
 }
 
-async function initKioskCloudDb(fbParams) {
-  if (!fbParams || !fbParams.p || !fbParams.k) return null;
-  await ensureFirebaseSdk();
-  const fbCfg = {
-    apiKey: String(fbParams.k).trim(),
-    authDomain: String(fbParams.d || `${fbParams.p}.firebaseapp.com`).trim(),
-    projectId: String(fbParams.p).trim(),
-    appId: String(fbParams.a || '').trim()
+function fetchWithTimeout(url, options = {}, timeoutMs = 7500) {
+  const ctrl = typeof AbortController !== 'undefined' ? new AbortController() : null;
+  const timer = ctrl ? setTimeout(() => ctrl.abort(), timeoutMs) : null;
+  const opts = ctrl ? { ...options, signal: ctrl.signal } : options;
+  return fetch(url, opts).finally(() => {
+    if (timer) clearTimeout(timer);
+  });
+}
+
+function parseFirestoreRestValue(v) {
+  if (!v || typeof v !== 'object') return null;
+  if ('stringValue' in v) return v.stringValue;
+  if ('integerValue' in v) return Number(v.integerValue);
+  if ('doubleValue' in v) return Number(v.doubleValue);
+  if ('booleanValue' in v) return Boolean(v.booleanValue);
+  if ('nullValue' in v) return null;
+  if ('arrayValue' in v) {
+    return (v.arrayValue?.values || []).map(parseFirestoreRestValue);
+  }
+  if ('mapValue' in v) {
+    const out = {};
+    const fields = v.mapValue?.fields || {};
+    Object.keys(fields).forEach((k) => {
+      out[k] = parseFirestoreRestValue(fields[k]);
+    });
+    return out;
+  }
+  return null;
+}
+
+function parseFirestoreRestDoc(docJson) {
+  if (!docJson || !docJson.fields) return null;
+  const out = {};
+  Object.keys(docJson.fields).forEach((k) => {
+    out[k] = parseFirestoreRestValue(docJson.fields[k]);
+  });
+  return out;
+}
+
+function toFirestoreRestValue(val) {
+  if (val === null || val === undefined) return { nullValue: null };
+  if (typeof val === 'boolean') return { booleanValue: val };
+  if (typeof val === 'number') {
+    if (Number.isInteger(val)) return { integerValue: String(val) };
+    return { doubleValue: val };
+  }
+  if (Array.isArray(val)) {
+    return { arrayValue: { values: val.map(toFirestoreRestValue) } };
+  }
+  if (typeof val === 'object') {
+    const fields = {};
+    Object.keys(val).forEach((k) => {
+      if (val[k] !== undefined) fields[k] = toFirestoreRestValue(val[k]);
+    });
+    return { mapValue: { fields } };
+  }
+  return { stringValue: String(val) };
+}
+
+function buildRosterFromMainPayload(payloadRaw) {
+  const parsed = typeof payloadRaw === 'string' ? JSON.parse(payloadRaw) : payloadRaw;
+  const today = todayISO();
+  const openTeachers = {};
+  (parsed.staffLogs || []).forEach((l) => {
+    if (l.date === today && !l.checkOut && l.teacherId) {
+      openTeachers[l.teacherId] = { checkIn: l.checkIn, logId: l.id };
+    }
+  });
+  return {
+    instituteName: parsed.settings?.instituteName || '',
+    shiftStart: parsed.settings?.shiftStart || '15:00',
+    shiftEnd: parsed.settings?.shiftEnd || '20:30',
+    adminPhone: parsed.settings?.adminPhone || '',
+    today,
+    openTeachers,
+    teachers: (parsed.teachers || []).map((t) => ({
+      id: t.id,
+      name: t.name,
+      subject: t.subject || '',
+      barcode: t.barcode || ''
+    }))
   };
-  const appName = `kiosk_${fbCfg.projectId}`;
-  const existing = (window.firebase.apps || []).find((a) => a.name === appName);
-  const kApp = existing || window.firebase.initializeApp(fbCfg, appName);
-  const kDb = kApp.firestore();
-  const code = sanitizeCode(fbParams.c || 'nukhba-main');
-  return { db: kDb, code, instRef: kDb.collection('institutes').doc(code) };
 }
 
 async function fetchKioskPublicRoster(fbParams) {
+  if (!fbParams || !fbParams.p || !fbParams.k) return { ok: false, reason: 'no_config' };
+  const projectId = encodeURIComponent(String(fbParams.p).trim());
+  const apiKey = encodeURIComponent(String(fbParams.k).trim());
+  const code = encodeURIComponent(sanitizeCode(fbParams.c || 'nukhba-main'));
+  const baseRest = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/institutes/${code}`;
+
   try {
-    const client = await initKioskCloudDb(fbParams);
-    if (!client) return { ok: false, reason: 'no_config' };
-    try {
-      const snap = await client.instRef.collection('public').doc('roster').get();
-      if (snap.exists && snap.data()) {
-        return { ok: true, data: snap.data(), source: 'public_roster' };
-      }
-    } catch (err) {
-      // Fallback: if Firestore is in test mode or device is signed in, try main doc
+    // 1. Fast direct REST read of public/roster (no heavy Firebase SDK download needed!)
+    const r1 = await fetchWithTimeout(`${baseRest}/public/roster?key=${apiKey}`, { method: 'GET' }, 7000);
+    if (r1.ok) {
+      const json = await r1.json();
+      const data = parseFirestoreRestDoc(json);
+      if (data) return { ok: true, data, source: 'public_roster' };
+    }
+
+    // 2. Fallback: if Firestore is in test mode, try reading main institute doc
+    if (r1.status === 404 || r1.status === 403) {
       try {
-        const mainSnap = await client.instRef.get();
-        if (mainSnap.exists && mainSnap.data()?.payload) {
-          const parsed = typeof mainSnap.data().payload === 'string'
-            ? JSON.parse(mainSnap.data().payload)
-            : mainSnap.data().payload;
-          const today = todayISO();
-          const openTeachers = {};
-          (parsed.staffLogs || []).forEach((l) => {
-            if (l.date === today && !l.checkOut && l.teacherId) {
-              openTeachers[l.teacherId] = { checkIn: l.checkIn, logId: l.id };
-            }
-          });
-          return {
-            ok: true,
-            source: 'main_doc',
-            data: {
-              instituteName: parsed.settings?.instituteName || '',
-              shiftStart: parsed.settings?.shiftStart || '15:00',
-              shiftEnd: parsed.settings?.shiftEnd || '20:30',
-              adminPhone: parsed.settings?.adminPhone || '',
-              today,
-              openTeachers,
-              teachers: (parsed.teachers || []).map((t) => ({
-                id: t.id,
-                name: t.name,
-                subject: t.subject || '',
-                barcode: t.barcode || ''
-              }))
-            }
-          };
+        const r2 = await fetchWithTimeout(`${baseRest}?key=${apiKey}`, { method: 'GET' }, 6000);
+        if (r2.ok) {
+          const j2 = await r2.json();
+          const d2 = parseFirestoreRestDoc(j2);
+          if (d2 && d2.payload) {
+            return { ok: true, data: buildRosterFromMainPayload(d2.payload), source: 'main_doc' };
+          }
         }
       } catch {}
-      return { ok: false, reason: String(err?.code || err?.message || 'permission-denied') };
     }
-    return { ok: false, reason: 'not_found' };
+
+    if (r1.status === 403) return { ok: false, reason: 'permission-denied' };
+    if (r1.status === 404) return { ok: false, reason: 'not_found' };
+    return { ok: false, reason: `http_${r1.status}` };
   } catch (err) {
-    return { ok: false, reason: String(err?.message || 'network_error') };
+    if (err && err.name === 'AbortError') return { ok: false, reason: 'timeout' };
+    return { ok: false, reason: 'network_error' };
   }
 }
 
 async function publishKioskCloudCheckin(fbParams, personType, action, person, extra = {}) {
+  if (!fbParams || !fbParams.p || !fbParams.k) {
+    return { ok: false, error: 'الربط السحابي غير مفعّل' };
+  }
+  const projectId = encodeURIComponent(String(fbParams.p).trim());
+  const apiKey = encodeURIComponent(String(fbParams.k).trim());
+  const code = encodeURIComponent(sanitizeCode(fbParams.c || 'nukhba-main'));
+  const ev = {
+    id: uid('chk'),
+    deviceId: getDeviceId(),
+    personType,
+    action, // 'in' | 'out' | 'toggle'
+    personId: person.id || '',
+    name: person.name || '',
+    barcode: person.barcode || '',
+    date: extra.date || todayISO(),
+    time: extra.time || new Date().toTimeString().slice(0, 5),
+    studentsCount: extra.studentsCount !== undefined ? Number(extra.studentsCount) : 0,
+    studentsNames: Array.isArray(extra.studentsNames) ? extra.studentsNames : [],
+    workedMinutes: extra.workedMinutes !== undefined ? Number(extra.workedMinutes) : 0,
+    source: 'wall_qr',
+    ts: Date.now()
+  };
+
   try {
-    const client = await initKioskCloudDb(fbParams);
-    if (!client) return { ok: false, error: 'الربط السحابي غير مفعّل' };
-    const ev = {
-      id: uid('chk'),
-      deviceId: getDeviceId(),
-      personType,
-      action, // 'in' | 'out' | 'toggle'
-      personId: person.id || '',
-      name: person.name || '',
-      barcode: person.barcode || '',
-      date: extra.date || todayISO(),
-      time: extra.time || new Date().toTimeString().slice(0, 5),
-      studentsCount: extra.studentsCount !== undefined ? extra.studentsCount : 0,
-      studentsNames: Array.isArray(extra.studentsNames) ? extra.studentsNames : [],
-      workedMinutes: extra.workedMinutes !== undefined ? extra.workedMinutes : 0,
-      source: 'wall_qr',
-      ts: Date.now()
-    };
-    await client.instRef.collection('checkins').add(ev);
-    return { ok: true, id: ev.id };
+    const restUrl = `https://firestore.googleapis.com/v1/projects/${projectId}/databases/(default)/documents/institutes/${code}/checkins?key=${apiKey}`;
+    const fields = {};
+    Object.keys(ev).forEach((k) => {
+      fields[k] = toFirestoreRestValue(ev[k]);
+    });
+    const res = await fetchWithTimeout(
+      restUrl,
+      {
+        method: 'POST',
+        headers: { 'Content-Type': 'application/json' },
+        body: JSON.stringify({ fields })
+      },
+      8000
+    );
+    if (res.ok) {
+      return { ok: true, id: ev.id };
+    }
+    if (res.status === 403) {
+      return { ok: false, error: 'قواعد الحماية في Firebase تمنع الإرسال — حدّث Firestore Rules' };
+    }
+    return { ok: false, error: `تعذر الإرسال (رمز ${res.status})` };
   } catch (err) {
+    if (err && err.name === 'AbortError') {
+      return { ok: false, error: 'انتهت مهلة الاتصال بالإنترنت' };
+    }
     return { ok: false, error: err?.message || 'فشل إرسال السجل للسحابة' };
   }
 }
@@ -347,6 +426,9 @@ function attachCloudListeners(cfg) {
       setCloudStatus('online');
       cloudLastSyncAt = Date.now();
       updateCloudBadgeUI();
+      if (firstSnapshot && Array.isArray(state.teachers) && state.teachers.length > 0) {
+        syncPublicRosterToCloud(cfg);
+      }
       if (!snap.exists) {
         firstSnapshot = false;
         return;
