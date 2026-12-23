@@ -196,7 +196,7 @@ function monthsBetweenISO(startISO, endISO) {
   return Math.max(1, (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth()) + (d2.getDate() >= d1.getDate() ? 1 : 0));
 }
 
-function getTeacherDailyStudents(teacherId, dateStr = todayISO()) {
+function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
   const classIds = state.classes.filter((c) => c.teacherId === teacherId).map((c) => c.id);
   const presentSet = new Set();
   classIds.forEach((cid) => {
@@ -205,7 +205,123 @@ function getTeacherDailyStudents(teacherId, dateStr = todayISO()) {
       if (status === 'present') presentSet.add(sid);
     });
   });
-  return presentSet.size;
+  const students = [];
+  const names = [];
+  presentSet.forEach((sid) => {
+    const s = state.students.find((x) => x.id === sid);
+    if (s) {
+      students.push(s);
+      names.push(s.name);
+    }
+  });
+  return { count: presentSet.size, names, students };
+}
+
+function getEffectiveTeacherDailyStudents(teacherId, dateStr = todayISO(), log = null) {
+  const live = getTeacherDailyStudentDetails(teacherId, dateStr);
+  const savedNames = Array.isArray(log?.studentsNames) ? log.studentsNames : [];
+  const savedCount = log?.studentsCount !== undefined ? Number(log.studentsCount) : null;
+  if (live.count > 0) return live;
+  if (savedNames.length > 0) return { count: Math.max(savedNames.length, savedCount || 0), names: savedNames, students: [] };
+  if (savedCount !== null && savedCount > 0) return { count: savedCount, names: [], students: [] };
+  return live;
+}
+
+function getTeacherDailyStudents(teacherId, dateStr = todayISO()) {
+  return getTeacherDailyStudentDetails(teacherId, dateStr).count;
+}
+
+function renderDailyStudentsBoxHtml(teacherId, dateStr, info, logId = '') {
+  const chips = info.names.length > 0
+    ? `<div class="student-name-chips">${info.names.map((n, i) => `<span class="student-name-chip">${i + 1}. ${escapeHTML(n)}</span>`).join('')}</div>`
+    : `<div class="item-meta">لم يُسجَّل حضور طلاب لهذا اليوم بعد</div>`;
+  return `
+    <div class="daily-students-box">
+      <div class="daily-students-title">
+        <span>الطلاب المأخوذون يومياً (${info.count} طالب)</span>
+        <button class="btn btn-sm btn-secondary" style="padding:3px 8px; font-size:0.7rem;" onclick="openTeacherDailyStudentsModal('${teacherId}', '${dateStr}', '${logId}')">${info.count > 0 ? 'عرض / تعديل الأسماء' : '+ تحديد الطلاب'}</button>
+      </div>
+      ${chips}
+    </div>
+  `;
+}
+
+function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = '') {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const teacherClasses = state.classes.filter((c) => c.teacherId === teacherId);
+  const classIds = new Set(teacherClasses.map((c) => c.id));
+  const teacherStudents = state.students.filter((s) => classIds.has(s.classId));
+
+  const checkboxes = teacherStudents.length === 0
+    ? '<div class="empty-state">لا يوجد طلاب مسجلون في صفوف هذا المدرس بعد.</div>'
+    : teacherStudents.map((s) => {
+        const cls = teacherClasses.find((c) => c.id === s.classId);
+        const rec = state.attendance?.[`${dateStr}::${s.classId}`] || {};
+        const checked = rec[s.id] === 'present';
+        return `
+          <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
+            <div style="display:flex; align-items:center; gap:10px;">
+              <input type="checkbox" name="stuIds" value="${s.id}" data-class="${s.classId}" ${checked ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
+              <div>
+                <div class="item-title" style="font-size:0.88rem;">${escapeHTML(s.name)}</div>
+                <div class="item-meta">${escapeHTML(cls?.name || '')}</div>
+              </div>
+            </div>
+            <span class="badge ${checked ? 'badge-success' : 'badge-muted'}">${checked ? 'حاضر' : 'غير حاضر'}</span>
+          </label>
+        `;
+      }).join('');
+
+  openModal(
+    `الطلاب المأخوذون — ${t.name}`,
+    `
+    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • حدد الطلاب الذين أخذهم الأستاذ اليوم لحفظ العدد والأسماء في السجل والتقرير</div>
+    <form onsubmit="saveTeacherDailyStudentsForm(event, '${teacherId}', '${dateStr}', '${logId}')">
+      ${checkboxes}
+      ${teacherStudents.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ عدد وأسماء الطلاب</button>' : ''}
+    </form>
+    `
+  );
+}
+
+function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
+  e.preventDefault();
+  const checkedBoxes = Array.from(e.target.querySelectorAll('input[name="stuIds"]'));
+  const presentNames = [];
+  let presentCount = 0;
+
+  checkedBoxes.forEach((cb) => {
+    const sid = cb.value;
+    const cid = cb.dataset.class;
+    const key = `${dateStr}::${cid}`;
+    if (!state.attendance[key]) state.attendance[key] = {};
+    if (cb.checked) {
+      state.attendance[key][sid] = 'present';
+      const s = state.students.find((x) => x.id === sid);
+      if (s) presentNames.push(s.name);
+      presentCount += 1;
+    } else if (state.attendance[key][sid] === 'present') {
+      state.attendance[key][sid] = 'absent';
+    }
+  });
+
+  // Also sync snapshot onto matching staffLog(s) for that day
+  (state.staffLogs || []).forEach((l) => {
+    if ((logId && l.id === logId) || (l.teacherId === teacherId && l.date === dateStr)) {
+      l.studentsCount = presentCount;
+      l.studentsNames = presentNames;
+      const t = state.teachers.find((x) => x.id === teacherId);
+      if (t && l.checkOut) {
+        l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
+      }
+    }
+  });
+
+  saveState();
+  closeModal();
+  showToast(`تم حفظ ${presentCount} طالب وأسمائهم بنجاح`, 'success');
+  renderCurrentView();
 }
 
 function getStudentInstallmentInfo(student) {
@@ -2027,11 +2143,15 @@ function sendTeacherDailyWhatsApp(logId) {
   const t = state.teachers.find((x) => x.id === log.teacherId);
   if (!t) return;
   const m = calcShiftMetrics(log.checkIn, log.checkOut);
-  const studentsCount = log.studentsCount !== undefined ? log.studentsCount : getTeacherDailyStudents(t.id, log.date);
+  const stuInfo = getEffectiveTeacherDailyStudents(t.id, log.date, log);
+  const studentsCount = stuInfo.count;
+  const namesBlock = stuInfo.names.length > 0
+    ? `\n- أسماء الطلاب:\n${stuInfo.names.map((n, i) => `  ${i + 1}. ${n}`).join('\n')}`
+    : `\n- أسماء الطلاب: لم تُسجَّل بعد`;
   const st = calculateTeacherStats(t, log.date);
   const dailyPay = log.dailyEarning !== undefined ? log.dailyEarning : st.dailyEstimatedPay;
   const lateNote = m.lateMinutes > 0 ? `\n- التأخير عن بدء الدوام: ${formatMinutesText(m.lateMinutes)}` : '';
-  const msg = `تقرير دوام يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${log.date}\n- وقت الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}\n- وقت الدخول: ${formatTime12h(log.checkIn)}\n- وقت الخروج: ${formatTime12h(log.checkOut)}\n- مدة التواجد: ${calcDurationText(log.checkIn, log.checkOut)}${lateNote}\n- عدد الطلاب المأخوذين يومياً: ${studentsCount} طالب\n- التقدير اليومي من الراتب: ${formatMoney(dailyPay)}\nشكراً لجهودكم!`;
+  const msg = `تقرير دوام يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${log.date}\n- وقت الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}\n- وقت الدخول: ${formatTime12h(log.checkIn)}\n- وقت الخروج: ${formatTime12h(log.checkOut)}\n- مدة التواجد: ${calcDurationText(log.checkIn, log.checkOut)}${lateNote}\n- عدد الطلاب المأخوذين يومياً: ${studentsCount} طالب${namesBlock}\n- التقدير اليومي من الراتب: ${formatMoney(dailyPay)}\nشكراً لجهودكم!`;
   openWhatsApp(t.phone, msg);
 }
 
@@ -2080,7 +2200,8 @@ function renderStaffAttendanceLog() {
               const isIn = !log.checkOut;
               const m = calcShiftMetrics(log.checkIn, log.checkOut);
               const dur = calcDurationText(log.checkIn, log.checkOut);
-              const sc = log.studentsCount !== undefined ? log.studentsCount : (t ? getTeacherDailyStudents(t.id, log.date) : 0);
+              const stuInfo = t ? getEffectiveTeacherDailyStudents(t.id, log.date, log) : { count: log.studentsCount || 0, names: log.studentsNames || [] };
+              const sc = stuInfo.count;
               return `
                 <div class="item-card">
                   <div class="item-top">
@@ -2108,6 +2229,7 @@ function renderStaffAttendanceLog() {
                     </div>
                   </div>
                   ${m.lateMinutes > 0 ? `<div class="item-meta" style="color:var(--danger); font-weight:700; margin-bottom:6px;">⏱ متأخر عن ${formatTime12h(state.settings.shiftStart)} بـ ${formatMinutesText(m.lateMinutes)}</div>` : ''}
+                  ${t ? renderDailyStudentsBoxHtml(t.id, log.date, stuInfo, log.id) : ''}
                   <div class="item-actions">
                     ${isIn && t ? `<button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل خروج الآن</button>` : ''}
                     <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">ملخص واتساب للمدرس</button>
@@ -2180,9 +2302,10 @@ function renderStaffSalaries() {
                 <div class="mini-stat-val" style="color:var(--accent)">${formatMoney(st.remainingSalary)}</div>
               </div>
             </div>
-            <div class="item-meta" style="margin-bottom:8px;">
+            <div class="item-meta" style="margin-bottom:6px;">
               حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong> • أيام الدوام: <strong>${st.daysWorkedMonth}</strong> • تقدير اليوم: <strong>${formatMoney(st.dailyEstimatedPay)}</strong>
             </div>
+            ${renderDailyStudentsBoxHtml(t.id, todayISO(), getTeacherDailyStudentDetails(t.id, todayISO()))}
             <div class="item-actions">
               <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب / وصل صرف</button>
               <button class="btn btn-sm btn-secondary" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>
@@ -2689,17 +2812,21 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
   if (openLog) {
     openLog.checkOut = nowTime;
     const m = calcShiftMetrics(openLog.checkIn, openLog.checkOut);
-    const studentsCount = getTeacherDailyStudents(teacher.id, today);
+    const stuDetails = getTeacherDailyStudentDetails(teacher.id, today);
+    const studentsCount = stuDetails.count;
+    const studentsNames = stuDetails.names;
     openLog.workedMinutes = m.workedMinutes;
     openLog.lateMinutes = m.lateMinutes;
     openLog.studentsCount = studentsCount;
+    openLog.studentsNames = studentsNames;
     const stAfter = calculateTeacherStats(teacher, today);
     openLog.dailyEarning = stAfter.dailyEstimatedPay;
 
     saveState();
     renderCurrentView();
-    pushNotification(`خروج مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)} • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${studentsCount}`, 'out');
-    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'out', teacher, { date: today, time: nowTime, studentsCount, workedMinutes: m.workedMinutes });
+    const namesInline = studentsNames.length ? ` (${studentsNames.join('، ')})` : '';
+    pushNotification(`خروج مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)} • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${studentsCount}${namesInline}`, 'out');
+    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'out', teacher, { date: today, time: nowTime, studentsCount, studentsNames, workedMinutes: m.workedMinutes });
     showToast(`تم تسجيل خروج ${teacher.name} الساعة ${formatTime12h(nowTime)} • الطلاب: ${studentsCount}`, 'success');
 
     const mText = formatMinutesText(m.workedMinutes);
@@ -2715,12 +2842,13 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
           <div class="doc-field"><div class="doc-field-label">الخروج</div><div class="doc-field-val" style="color:var(--danger)">${formatTime12h(openLog.checkOut)}</div></div>
           <div class="doc-field"><div class="doc-field-label">مدة التواجد</div><div class="doc-field-val">${mText}</div></div>
           <div class="doc-field"><div class="doc-field-label">طلاب اليوم</div><div class="doc-field-val">${studentsCount} طالب</div></div>
+          <div class="doc-field full"><div class="doc-field-label">أسماء الطلاب المأخوذين اليوم</div><div class="doc-field-val">${studentsNames.length ? studentsNames.map((n, i) => `${i + 1}. ${escapeHTML(n)}`).join(' • ') : 'لم تُسجَّل أسماء بعد'}</div></div>
           <div class="doc-field full"><div class="doc-field-label">التقدير اليومي من الراتب</div><div class="doc-field-val" style="color:var(--primary)">${formatMoney(openLog.dailyEarning)}</div></div>
         </div>
       </div>
       <div style="display:flex; flex-direction:column; gap:8px;">
         <button class="btn btn-whatsapp btn-block" onclick="sendTeacherDailyWhatsApp('${openLog.id}')">إرسال ملخص اليوم للمدرس (واتساب)</button>
-        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\nالأستاذ: ${escapeHTML(teacher.name)}\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\nالمدة: ${escapeHTML(mText)}\nطلاب اليوم: ${studentsCount}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
+        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\nالأستاذ: ${escapeHTML(teacher.name)}\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\nالمدة: ${escapeHTML(mText)}\nطلاب اليوم: ${studentsCount}${studentsNames.length ? '\nأسماء الطلاب: ' + escapeHTML(studentsNames.join('، ')) : ''}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
       </div>
       `
     );
@@ -2737,13 +2865,15 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
       checkIn: nowTime,
       checkOut: null,
       lateMinutes: mIn.lateMinutes,
-      studentsCount: getTeacherDailyStudents(teacher.id, today)
+      studentsCount: getTeacherDailyStudentDetails(teacher.id, today).count,
+      studentsNames: getTeacherDailyStudentDetails(teacher.id, today).names
     });
     saveState();
     renderCurrentView();
+    const inStu = getTeacherDailyStudentDetails(teacher.id, today);
     const lateTxt = mIn.lateMinutes > 0 ? ` (تأخير ${formatMinutesText(mIn.lateMinutes)})` : '';
-    pushNotification(`دخول مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)}${lateTxt} • المادة: ${teacher.subject}`, 'in');
-    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'in', teacher, { date: today, time: nowTime, studentsCount: getTeacherDailyStudents(teacher.id, today) });
+    pushNotification(`دخول مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)}${lateTxt} • طلاب اليوم: ${inStu.count}${inStu.names.length ? ` (${inStu.names.join('، ')})` : ''}`, 'in');
+    if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'in', teacher, { date: today, time: nowTime, studentsCount: inStu.count, studentsNames: inStu.names });
     showToast(`تم تسجيل دخول ${teacher.name} الساعة ${formatTime12h(nowTime)}${lateTxt}`, 'success');
     if (state.settings.adminPhone) {
       openModal(

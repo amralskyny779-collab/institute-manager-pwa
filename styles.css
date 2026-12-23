@@ -1284,3 +1284,40 @@ html, body {
 }
 
 
+
+/* Teacher Daily Students List */
+.daily-students-box {
+  margin-top: 8px;
+  margin-bottom: 8px;
+  padding: 9px 10px;
+  border-radius: 10px;
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+}
+
+.daily-students-title {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: var(--primary-text);
+  margin-bottom: 6px;
+}
+
+.student-name-chips {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 5px;
+}
+
+.student-name-chip {
+  font-size: 0.73rem;
+  font-weight: 700;
+  padding: 3px 9px;
+  border-radius: 999px;
+  background: var(--primary-soft);
+  color: var(--primary-text);
+  border: 1px solid #99f6e4;
+}

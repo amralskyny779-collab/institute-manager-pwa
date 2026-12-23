@@ -288,7 +288,8 @@ function handleIncomingCloudCheckin(ev) {
   const title = ev.action === 'out'
     ? `خروج ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`
     : `دخول ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`;
-  const body = `الساعة ${formatTime12h(ev.time)} • ${ev.date || todayISO()}${ev.studentsCount !== undefined ? ` • طلاب اليوم: ${ev.studentsCount}` : ''} (عبر باركود الحائط)`;
+  const namesTxt = Array.isArray(ev.studentsNames) && ev.studentsNames.length ? ` (${ev.studentsNames.join('، ')})` : '';
+  const body = `الساعة ${formatTime12h(ev.time)} • ${ev.date || todayISO()}${ev.studentsCount !== undefined ? ` • طلاب اليوم: ${ev.studentsCount}${namesTxt}` : ''} (عبر باركود الحائط)`;
 
   // Avoid duplicate notification by event id
   const exists = (state.notifications || []).some((n) => n.cloudEventId === ev.id);
@@ -422,6 +423,7 @@ async function publishCloudCheckinEvent(personType, action, person, extra = {}) 
       date: extra.date || todayISO(),
       time: extra.time || new Date().toTimeString().slice(0, 5),
       studentsCount: extra.studentsCount,
+      studentsNames: Array.isArray(extra.studentsNames) ? extra.studentsNames : [],
       workedMinutes: extra.workedMinutes,
       ts: Date.now()
     };
