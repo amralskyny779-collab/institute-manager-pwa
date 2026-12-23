@@ -196,13 +196,19 @@ function monthsBetweenISO(startISO, endISO) {
   return Math.max(1, (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth()) + (d2.getDate() >= d1.getDate() ? 1 : 0));
 }
 
-function getEffectiveTakenByTeacherId(dateStr, classId, studentId) {
+function getEffectiveTakenByTeacherIds(dateStr, classId, studentId) {
   if (!state.attendanceTeachers) state.attendanceTeachers = {};
   const key = `${dateStr}::${classId}`;
-  const explicit = state.attendanceTeachers[key]?.[studentId];
-  if (explicit) return explicit;
+  const raw = state.attendanceTeachers[key]?.[studentId];
+  if (Array.isArray(raw)) return raw.filter(Boolean);
+  if (typeof raw === 'string' && raw) return [raw];
   const cls = state.classes.find((c) => c.id === classId);
-  return cls?.teacherId || '';
+  return cls?.teacherId ? [cls.teacherId] : [];
+}
+
+// Legacy single-value alias returning first assigned teacher id
+function getEffectiveTakenByTeacherId(dateStr, classId, studentId) {
+  return getEffectiveTakenByTeacherIds(dateStr, classId, studentId)[0] || '';
 }
 
 function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
@@ -213,8 +219,8 @@ function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
     const cid = key.slice(prefix.length);
     Object.entries(rec || {}).forEach(([sid, status]) => {
       if (status !== 'present') return;
-      const effTeacherId = getEffectiveTakenByTeacherId(dateStr, cid, sid);
-      if (effTeacherId === teacherId) presentSet.add(sid);
+      const effIds = getEffectiveTakenByTeacherIds(dateStr, cid, sid);
+      if (effIds.includes(teacherId)) presentSet.add(sid);
     });
   });
   const students = [];
@@ -245,13 +251,7 @@ function syncTeacherLogsForDate(dateStr, teacherIds = []) {
   });
 }
 
-function buildTeacherOptionsHtml(selectedTeacherId) {
-  return `<option value="">-- اختر المدرس --</option>` + state.teachers
-    .map((t) => `<option value="${t.id}" ${t.id === selectedTeacherId ? 'selected' : ''}>${escapeHTML(t.name)} (${escapeHTML(t.subject)})</option>`)
-    .join('');
-}
-
-function setStudentTakenBy(studentId, teacherId, dateStr = selectedAttDate, classId = null) {
+function saveStudentTakenByList(studentId, teacherIds, dateStr = selectedAttDate, classId = null, silentToast = false) {
   const s = state.students.find((x) => x.id === studentId);
   if (!s) return;
   const cid = classId || s.classId;
@@ -261,28 +261,114 @@ function setStudentTakenBy(studentId, teacherId, dateStr = selectedAttDate, clas
   if (!state.attendanceTeachers) state.attendanceTeachers = {};
   if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
 
-  const prevTeacherId = getEffectiveTakenByTeacherId(dateStr, cid, studentId);
-  if (teacherId) {
-    state.attendanceTeachers[key][studentId] = teacherId;
-    // Mark student present automatically with check-in time if not yet logged
+  const prevIds = getEffectiveTakenByTeacherIds(dateStr, cid, studentId);
+  const cleanIds = Array.from(new Set((teacherIds || []).filter(Boolean)));
+  state.attendanceTeachers[key][studentId] = cleanIds;
+
+  if (cleanIds.length > 0) {
     state.attendance[key][studentId] = 'present';
     if (!state.attendanceTimes[key][studentId]?.checkIn) {
       state.attendanceTimes[key][studentId] = { checkIn: new Date().toTimeString().slice(0, 5), checkOut: null };
     }
-  } else {
-    delete state.attendanceTeachers[key][studentId];
   }
 
-  syncTeacherLogsForDate(dateStr, [prevTeacherId, teacherId]);
+  syncTeacherLogsForDate(dateStr, [...prevIds, ...cleanIds]);
   saveState();
 
-  const t = state.teachers.find((x) => x.id === teacherId);
-  if (t) {
-    showToast(`تم حفظ (${s.name}) ضمن حساب ونسبة ${t.name}`, 'success');
-  } else {
-    showToast(`تم تحديث مدرس الطالب (${s.name})`);
+  if (!silentToast) {
+    if (cleanIds.length === 0) {
+      showToast(`تم إلغاء تحديد المدرسين للطالب (${s.name})`);
+    } else if (cleanIds.length === state.teachers.length && state.teachers.length > 0) {
+      showToast(`تم حفظ (${s.name}) ضمن حساب جميع المدرسين (${cleanIds.length})`, 'success');
+    } else {
+      showToast(`تم حفظ (${s.name}) ضمن حساب ${cleanIds.length} مدرس`, 'success');
+    }
   }
   renderCurrentView();
+}
+
+function removeTeacherFromStudent(studentId, teacherId, dateStr = selectedAttDate, classId = null) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cid = classId || s.classId;
+  const nextIds = getEffectiveTakenByTeacherIds(dateStr, cid, studentId).filter((id) => id !== teacherId);
+  saveStudentTakenByList(studentId, nextIds, dateStr, cid, false);
+}
+
+function assignAllTeachersToStudent(studentId, dateStr = selectedAttDate, classId = null) {
+  const allIds = state.teachers.map((t) => t.id);
+  saveStudentTakenByList(studentId, allIds, dateStr, classId, false);
+}
+
+function openStudentTeachersPickerModal(studentId, dateStr = selectedAttDate, classId = null) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cid = classId || s.classId;
+  const selectedSet = new Set(getEffectiveTakenByTeacherIds(dateStr, cid, studentId));
+
+  const rows = state.teachers.length === 0
+    ? '<div class="empty-state">لا يوجد مدرسون مسجلون بعد.</div>'
+    : state.teachers.map((t) => `
+        <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
+          <div style="display:flex; align-items:center; gap:10px;">
+            <input type="checkbox" name="teacherIds" value="${t.id}" ${selectedSet.has(t.id) ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
+            ${getAvatarHtml(t.photo, t.name)}
+            <div>
+              <div class="item-title" style="font-size:0.88rem;">${escapeHTML(t.name)}</div>
+              <div class="item-meta">${escapeHTML(t.subject)}</div>
+            </div>
+          </div>
+          <span class="badge ${selectedSet.has(t.id) ? 'badge-success' : 'badge-muted'}">${selectedSet.has(t.id) ? 'محدد' : 'اختيار'}</span>
+        </label>
+      `).join('');
+
+  openModal(
+    `المدرسون الذين أخذوا: ${s.name}`,
+    `
+    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • يمكنك اختيار أكثر من مدرس أو تحديد الكل بلا حدود</div>
+    <div style="display:flex; gap:8px; margin-bottom:10px;">
+      <button type="button" class="btn btn-sm btn-primary" style="flex:1;" onclick="document.querySelectorAll('#multi-teacher-form input[name=teacherIds]').forEach(c=>c.checked=true)">تحديد كل المدرسين</button>
+      <button type="button" class="btn btn-sm btn-secondary" style="flex:1;" onclick="document.querySelectorAll('#multi-teacher-form input[name=teacherIds]').forEach(c=>c.checked=false)">إلغاء الكل</button>
+    </div>
+    <form id="multi-teacher-form" onsubmit="saveStudentTeachersPickerForm(event, '${s.id}', '${dateStr}', '${cid}')">
+      ${rows}
+      ${state.teachers.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ المدرسين المحددين</button>' : ''}
+    </form>
+    `
+  );
+}
+
+function saveStudentTeachersPickerForm(e, studentId, dateStr, classId) {
+  e.preventDefault();
+  const checked = Array.from(e.target.querySelectorAll('input[name="teacherIds"]:checked')).map((c) => c.value);
+  closeModal();
+  saveStudentTakenByList(studentId, checked, dateStr, classId, false);
+}
+
+function renderTakenByMultiHtml(studentId, dateStr, classId, titleLabel = 'من أخذ الطالب:') {
+  const ids = getEffectiveTakenByTeacherIds(dateStr, classId, studentId);
+  const chips = ids.length > 0
+    ? ids.map((tid) => {
+        const t = state.teachers.find((x) => x.id === tid);
+        if (!t) return '';
+        return `<span class="taken-by-chip">${escapeHTML(t.name)} <button type="button" class="taken-by-chip-x" title="إزالة" onclick="removeTeacherFromStudent('${studentId}', '${tid}', '${dateStr}', '${classId}')">×</button></span>`;
+      }).join('')
+    : `<span class="taken-by-empty">لم يُحدَّد مدرس بعد</span>`;
+  const allBtn = state.teachers.length > 0
+    ? `<button type="button" class="taken-by-mini-btn all" onclick="assignAllTeachersToStudent('${studentId}', '${dateStr}', '${classId}')">الكل (${state.teachers.length})</button>`
+    : '';
+  return `
+    <div class="taken-by-multi">
+      <div class="taken-by-multi-head">
+        <span class="taken-by-label">${titleLabel} (${ids.length})</span>
+        <div style="display:flex; gap:5px;">
+          <button type="button" class="taken-by-mini-btn" onclick="openStudentTeachersPickerModal('${studentId}', '${dateStr}', '${classId}')">+ اختيار المدرسين</button>
+          ${allBtn}
+        </div>
+      </div>
+      <div class="taken-by-chips">${chips}</div>
+    </div>
+  `;
 }
 
 function getEffectiveTeacherDailyStudents(teacherId, dateStr = todayISO(), log = null) {
@@ -324,8 +410,8 @@ function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = 
     : teacherStudents.map((s) => {
         const cls = state.classes.find((c) => c.id === s.classId);
         const rec = state.attendance?.[`${dateStr}::${s.classId}`] || {};
-        const effTeacher = getEffectiveTakenByTeacherId(dateStr, s.classId, s.id);
-        const checked = rec[s.id] === 'present' && effTeacher === teacherId;
+        const effTeachers = getEffectiveTakenByTeacherIds(dateStr, s.classId, s.id);
+        const checked = rec[s.id] === 'present' && effTeachers.includes(teacherId);
         return `
           <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
             <div style="display:flex; align-items:center; gap:10px;">
@@ -365,15 +451,19 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
     if (!state.attendance[key]) state.attendance[key] = {};
     if (!state.attendanceTeachers) state.attendanceTeachers = {};
     if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
+    const curList = getEffectiveTakenByTeacherIds(dateStr, cid, sid);
     if (cb.checked) {
       state.attendance[key][sid] = 'present';
-      state.attendanceTeachers[key][sid] = teacherId;
+      state.attendanceTeachers[key][sid] = Array.from(new Set([...curList, teacherId]));
       const s = state.students.find((x) => x.id === sid);
       if (s) presentNames.push(s.name);
       presentCount += 1;
-    } else if (state.attendance[key][sid] === 'present' && getEffectiveTakenByTeacherId(dateStr, cid, sid) === teacherId) {
-      state.attendance[key][sid] = 'absent';
-      delete state.attendanceTeachers[key][sid];
+    } else if (curList.includes(teacherId)) {
+      const nextList = curList.filter((id) => id !== teacherId);
+      state.attendanceTeachers[key][sid] = nextList;
+      if (nextList.length === 0 && state.attendance[key][sid] === 'present') {
+        state.attendance[key][sid] = 'absent';
+      }
     }
   });
 
@@ -749,7 +839,7 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
     const [dStr, cid] = key.split('::');
     if (!String(dStr || '').startsWith(monthPrefix)) return;
     Object.entries(rec || {}).forEach(([sid, st]) => {
-      if (st === 'present' && getEffectiveTakenByTeacherId(dStr, cid, sid) === teacher.id) {
+      if (st === 'present' && getEffectiveTakenByTeacherIds(dStr, cid, sid).includes(teacher.id)) {
         attendanceStudentVisitsMonth += 1;
         takenStudentIdsMonth.add(sid);
       }
@@ -1266,12 +1356,7 @@ function renderStudentsList() {
                     </div>
                     ${badge}
                   </div>
-                  <div class="taken-by-row">
-                    <span class="taken-by-label">أخذ الطالب اليوم:</span>
-                    <select class="taken-by-select" onchange="setStudentTakenBy('${s.id}', this.value, todayISO(), '${s.classId}')">
-                      ${buildTeacherOptionsHtml(getEffectiveTakenByTeacherId(todayISO(), s.classId, s.id))}
-                    </select>
-                  </div>
+                  ${renderTakenByMultiHtml(s.id, todayISO(), s.classId, 'أخذ الطالب اليوم:')}
                   <div class="item-stats">
                     <div>
                       <div class="mini-stat-label">القسط الكلي</div>
@@ -1960,7 +2045,6 @@ function renderAttendanceDaily() {
             .map((s) => {
               const st = dayRecord[s.id] || '';
               const tRec = getStudentAttTime(selectedAttDate, selectedAttClassId, s.id);
-              const takenTeacherId = getEffectiveTakenByTeacherId(selectedAttDate, selectedAttClassId, s.id);
               return `
                 <div class="att-card">
                   <div class="att-card-top">
@@ -1981,12 +2065,7 @@ function renderAttendanceDaily() {
                       }
                     </div>
                   </div>
-                  <div class="taken-by-row">
-                    <span class="taken-by-label">المدرس (من أخذ الطالب):</span>
-                    <select class="taken-by-select" onchange="setStudentTakenBy('${s.id}', this.value, '${selectedAttDate}', '${selectedAttClassId}')">
-                      ${buildTeacherOptionsHtml(takenTeacherId)}
-                    </select>
-                  </div>
+                  ${renderTakenByMultiHtml(s.id, selectedAttDate, selectedAttClassId, 'المدرسون (من أخذ الطالب):')}
                   <div class="att-times-bar">
                     <span class="time-chip in">دخول: ${formatTime12h(tRec.checkIn)}</span>
                     <span class="time-chip out">خروج: ${formatTime12h(tRec.checkOut)}</span>
