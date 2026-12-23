@@ -1321,3 +1321,45 @@ html, body {
   color: var(--primary-text);
   border: 1px solid #99f6e4;
 }
+
+/* Student -> Taken-By Teacher Selector */
+.taken-by-row {
+  display: flex;
+  align-items: center;
+  gap: 8px;
+  margin-top: 8px;
+  padding: 6px 8px;
+  border-radius: 10px;
+  background: var(--primary-soft);
+  border: 1px solid #99f6e4;
+}
+
+.taken-by-label {
+  font-size: 0.72rem;
+  font-weight: 800;
+  color: var(--primary-text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}
+
+.taken-by-select {
+  flex: 1;
+  min-width: 0;
+  height: 32px;
+  padding: 2px 8px;
+  font-family: inherit;
+  font-size: 0.78rem;
+  font-weight: 700;
+  color: #0f172a;
+  background: #ffffff;
+  border: 1px solid #5eead4;
+  border-radius: 8px;
+}
+
+.taken-by-badge {
+  font-size: 0.7rem;
+  font-weight: 800;
+  color: var(--primary-text);
+  white-space: nowrap;
+  flex-shrink: 0;
+}

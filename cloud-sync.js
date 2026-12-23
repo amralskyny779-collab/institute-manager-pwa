@@ -237,6 +237,7 @@ function attachCloudListeners(cfg) {
             teacherPayouts: parsed.teacherPayouts || [],
             attendance: parsed.attendance || {},
             attendanceTimes: parsed.attendanceTimes || {},
+      attendanceTeachers: parsed.attendanceTeachers || {},
             exams: parsed.exams || [],
             staffLogs: parsed.staffLogs || [],
             notifications: parsed.notifications || []
@@ -389,6 +390,7 @@ async function pullStateFromCloud(showMessage = true) {
       ...parsed,
       settings: { ...def.settings, ...(parsed.settings || {}) },
       attendanceTimes: parsed.attendanceTimes || {},
+      attendanceTeachers: parsed.attendanceTeachers || {},
       manualPayments: parsed.manualPayments || [],
       notifications: parsed.notifications || []
     };

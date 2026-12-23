@@ -196,13 +196,25 @@ function monthsBetweenISO(startISO, endISO) {
   return Math.max(1, (d2.getFullYear() - d1.getFullYear()) * 12 + (d2.getMonth() - d1.getMonth()) + (d2.getDate() >= d1.getDate() ? 1 : 0));
 }
 
+function getEffectiveTakenByTeacherId(dateStr, classId, studentId) {
+  if (!state.attendanceTeachers) state.attendanceTeachers = {};
+  const key = `${dateStr}::${classId}`;
+  const explicit = state.attendanceTeachers[key]?.[studentId];
+  if (explicit) return explicit;
+  const cls = state.classes.find((c) => c.id === classId);
+  return cls?.teacherId || '';
+}
+
 function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
-  const classIds = state.classes.filter((c) => c.teacherId === teacherId).map((c) => c.id);
   const presentSet = new Set();
-  classIds.forEach((cid) => {
-    const rec = state.attendance?.[`${dateStr}::${cid}`] || {};
-    Object.entries(rec).forEach(([sid, status]) => {
-      if (status === 'present') presentSet.add(sid);
+  const prefix = `${dateStr}::`;
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    if (!key.startsWith(prefix)) return;
+    const cid = key.slice(prefix.length);
+    Object.entries(rec || {}).forEach(([sid, status]) => {
+      if (status !== 'present') return;
+      const effTeacherId = getEffectiveTakenByTeacherId(dateStr, cid, sid);
+      if (effTeacherId === teacherId) presentSet.add(sid);
     });
   });
   const students = [];
@@ -215,6 +227,62 @@ function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
     }
   });
   return { count: presentSet.size, names, students };
+}
+
+function syncTeacherLogsForDate(dateStr, teacherIds = []) {
+  const ids = new Set(teacherIds.filter(Boolean));
+  if (ids.size === 0) return;
+  (state.staffLogs || []).forEach((l) => {
+    if (l.date === dateStr && ids.has(l.teacherId)) {
+      const det = getTeacherDailyStudentDetails(l.teacherId, dateStr);
+      l.studentsCount = det.count;
+      l.studentsNames = det.names;
+      const t = state.teachers.find((x) => x.id === l.teacherId);
+      if (t && l.checkOut) {
+        l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
+      }
+    }
+  });
+}
+
+function buildTeacherOptionsHtml(selectedTeacherId) {
+  return `<option value="">-- اختر المدرس --</option>` + state.teachers
+    .map((t) => `<option value="${t.id}" ${t.id === selectedTeacherId ? 'selected' : ''}>${escapeHTML(t.name)} (${escapeHTML(t.subject)})</option>`)
+    .join('');
+}
+
+function setStudentTakenBy(studentId, teacherId, dateStr = selectedAttDate, classId = null) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cid = classId || s.classId;
+  const key = `${dateStr}::${cid}`;
+  if (!state.attendance[key]) state.attendance[key] = {};
+  if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+  if (!state.attendanceTeachers) state.attendanceTeachers = {};
+  if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
+
+  const prevTeacherId = getEffectiveTakenByTeacherId(dateStr, cid, studentId);
+  if (teacherId) {
+    state.attendanceTeachers[key][studentId] = teacherId;
+    // Mark student present automatically with check-in time if not yet logged
+    state.attendance[key][studentId] = 'present';
+    if (!state.attendanceTimes[key][studentId]?.checkIn) {
+      state.attendanceTimes[key][studentId] = { checkIn: new Date().toTimeString().slice(0, 5), checkOut: null };
+    }
+  } else {
+    delete state.attendanceTeachers[key][studentId];
+  }
+
+  syncTeacherLogsForDate(dateStr, [prevTeacherId, teacherId]);
+  saveState();
+
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (t) {
+    showToast(`تم حفظ (${s.name}) ضمن حساب ونسبة ${t.name}`, 'success');
+  } else {
+    showToast(`تم تحديث مدرس الطالب (${s.name})`);
+  }
+  renderCurrentView();
 }
 
 function getEffectiveTeacherDailyStudents(teacherId, dateStr = todayISO(), log = null) {
@@ -249,16 +317,15 @@ function renderDailyStudentsBoxHtml(teacherId, dateStr, info, logId = '') {
 function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = '') {
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
-  const teacherClasses = state.classes.filter((c) => c.teacherId === teacherId);
-  const classIds = new Set(teacherClasses.map((c) => c.id));
-  const teacherStudents = state.students.filter((s) => classIds.has(s.classId));
+  const teacherStudents = state.students;
 
   const checkboxes = teacherStudents.length === 0
-    ? '<div class="empty-state">لا يوجد طلاب مسجلون في صفوف هذا المدرس بعد.</div>'
+    ? '<div class="empty-state">لا يوجد طلاب مسجلون بعد.</div>'
     : teacherStudents.map((s) => {
-        const cls = teacherClasses.find((c) => c.id === s.classId);
+        const cls = state.classes.find((c) => c.id === s.classId);
         const rec = state.attendance?.[`${dateStr}::${s.classId}`] || {};
-        const checked = rec[s.id] === 'present';
+        const effTeacher = getEffectiveTakenByTeacherId(dateStr, s.classId, s.id);
+        const checked = rec[s.id] === 'present' && effTeacher === teacherId;
         return `
           <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
             <div style="display:flex; align-items:center; gap:10px;">
@@ -296,13 +363,17 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
     const cid = cb.dataset.class;
     const key = `${dateStr}::${cid}`;
     if (!state.attendance[key]) state.attendance[key] = {};
+    if (!state.attendanceTeachers) state.attendanceTeachers = {};
+    if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
     if (cb.checked) {
       state.attendance[key][sid] = 'present';
+      state.attendanceTeachers[key][sid] = teacherId;
       const s = state.students.find((x) => x.id === sid);
       if (s) presentNames.push(s.name);
       presentCount += 1;
-    } else if (state.attendance[key][sid] === 'present') {
+    } else if (state.attendance[key][sid] === 'present' && getEffectiveTakenByTeacherId(dateStr, cid, sid) === teacherId) {
       state.attendance[key][sid] = 'absent';
+      delete state.attendanceTeachers[key][sid];
     }
   });
 
@@ -523,6 +594,7 @@ function getDefaultState() {
     attendance: {
       [`${today}::c1`]: { s1: 'present', s2: 'present' }
     },
+    attendanceTeachers: {},
     attendanceTimes: {
       [`${today}::c1`]: { s1: { checkIn: '15:05', checkOut: null }, s2: { checkIn: '15:00', checkOut: null } }
     },
@@ -592,7 +664,8 @@ function loadState() {
       teacherPayouts: parsed.teacherPayouts || [],
       manualPayments: parsed.manualPayments || [],
       notifications: parsed.notifications || [],
-      attendanceTimes: parsed.attendanceTimes || {}
+      attendanceTimes: parsed.attendanceTimes || {},
+      attendanceTeachers: parsed.attendanceTeachers || {}
     };
   } catch {
     return getDefaultState();
@@ -669,15 +742,18 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
     monthlyPresentStudentVisits += sc || 0;
   });
 
-  // Also count attendance days even if teacher didn't scan barcode yet
+  // Also count attendance days across ALL classes where THIS teacher took the student
   let attendanceStudentVisitsMonth = 0;
+  const takenStudentIdsMonth = new Set();
   Object.entries(state.attendance || {}).forEach(([key, rec]) => {
     const [dStr, cid] = key.split('::');
-    if (String(dStr || '').startsWith(monthPrefix) && classIds.has(cid)) {
-      Object.values(rec || {}).forEach((st) => {
-        if (st === 'present') attendanceStudentVisitsMonth += 1;
-      });
-    }
+    if (!String(dStr || '').startsWith(monthPrefix)) return;
+    Object.entries(rec || {}).forEach(([sid, st]) => {
+      if (st === 'present' && getEffectiveTakenByTeacherId(dStr, cid, sid) === teacher.id) {
+        attendanceStudentVisitsMonth += 1;
+        takenStudentIdsMonth.add(sid);
+      }
+    });
   });
   const effectiveMonthlyVisits = Math.max(monthlyPresentStudentVisits, attendanceStudentVisitsMonth);
 
@@ -1184,11 +1260,17 @@ function renderStudentsList() {
               return `
                 <div class="item-card">
                   <div class="item-top">
-                    <div>
+                    <div style="flex:1; min-width:0;">
                       <h3 class="item-title">${escapeHTML(s.name)}</h3>
                       <div class="item-meta">${escapeHTML(cls?.name || 'بدون صف')} • ولي الأمر: ${escapeHTML(s.guardianPhone)} • كود: <strong>${escapeHTML(s.barcode || '')}</strong></div>
                     </div>
                     ${badge}
+                  </div>
+                  <div class="taken-by-row">
+                    <span class="taken-by-label">أخذ الطالب اليوم:</span>
+                    <select class="taken-by-select" onchange="setStudentTakenBy('${s.id}', this.value, todayISO(), '${s.classId}')">
+                      ${buildTeacherOptionsHtml(getEffectiveTakenByTeacherId(todayISO(), s.classId, s.id))}
+                    </select>
                   </div>
                   <div class="item-stats">
                     <div>
@@ -1878,6 +1960,7 @@ function renderAttendanceDaily() {
             .map((s) => {
               const st = dayRecord[s.id] || '';
               const tRec = getStudentAttTime(selectedAttDate, selectedAttClassId, s.id);
+              const takenTeacherId = getEffectiveTakenByTeacherId(selectedAttDate, selectedAttClassId, s.id);
               return `
                 <div class="att-card">
                   <div class="att-card-top">
@@ -1897,6 +1980,12 @@ function renderAttendanceDaily() {
                           : ''
                       }
                     </div>
+                  </div>
+                  <div class="taken-by-row">
+                    <span class="taken-by-label">المدرس (من أخذ الطالب):</span>
+                    <select class="taken-by-select" onchange="setStudentTakenBy('${s.id}', this.value, '${selectedAttDate}', '${selectedAttClassId}')">
+                      ${buildTeacherOptionsHtml(takenTeacherId)}
+                    </select>
                   </div>
                   <div class="att-times-bar">
                     <span class="time-chip in">دخول: ${formatTime12h(tRec.checkIn)}</span>
@@ -3576,7 +3665,8 @@ function importBackup(e) {
         ...def,
         ...parsed,
         settings: { ...def.settings, ...(parsed.settings || {}) },
-        attendanceTimes: parsed.attendanceTimes || {}
+        attendanceTimes: parsed.attendanceTimes || {},
+      attendanceTeachers: parsed.attendanceTeachers || {}
       };
       saveState();
       closeModal();
@@ -3603,6 +3693,7 @@ function clearAllData() {
     teacherPayouts: [],
     attendance: {},
     attendanceTimes: {},
+    attendanceTeachers: {},
     exams: [],
     staffLogs: []
   };
