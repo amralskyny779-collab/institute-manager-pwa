@@ -1,10 +1,10 @@
-const CACHE_NAME = 'institute-pwa-v14';
+const CACHE_NAME = 'institute-pwa-v15';
 const ASSETS = [
   './',
   './index.html',
-  './styles.css?v=14',
-  './cloud-sync.js?v=14',
-  './app.js?v=14',
+  './styles.css?v=15',
+  './cloud-sync.js?v=15',
+  './app.js?v=15',
   './manifest.json',
   './icon.svg'
 ];

@@ -1295,6 +1295,7 @@ function getDefaultState() {
       }
     ],
     manualPayments: [],
+    teacherAdjustments: [],
     notifications: [],
     staffLogs: [
       {
@@ -1318,6 +1319,7 @@ let selectedAttClassId = state.classes[0]?.id || '';
 let selectedAttDate = todayISO();
 let selectedStaffLogDate = todayISO();
 let selectedSalaryDate = todayISO();
+let selectedFinanceMonth = 'all'; // 'all' | 'YYYY-MM'
 let studentSearch = '';
 let studentClassFilter = 'all';
 let studentStatusFilter = 'all'; // 'all' | 'debtors' | 'paid'
@@ -1348,6 +1350,7 @@ function loadState() {
       students,
       expenses,
       teacherPayouts: parsed.teacherPayouts || [],
+      teacherAdjustments: parsed.teacherAdjustments || [],
       manualPayments: parsed.manualPayments || [],
       notifications: parsed.notifications || [],
       attendanceTimes: parsed.attendanceTimes || {},
@@ -1598,9 +1601,25 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
     }
   }
 
-  const paidOut = (state.teacherPayouts || [])
-    .filter((p) => p.teacherId === teacher.id)
+  const isMonthlyMode = ['daily_fixed', 'per_daily_student', 'lecture_hourly', 'hourly', 'daily_students_percent'].includes(mode);
+  const allAdj = (state.teacherAdjustments || []).filter((a) => a.teacherId === teacher.id);
+  const monthAdj = allAdj.filter((a) => String(a.date || '').startsWith(monthPrefix));
+  const totalBonuses = allAdj.filter((a) => a.type === 'bonus').reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+  const totalDeductions = allAdj.filter((a) => a.type === 'deduction').reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+  const monthBonuses = monthAdj.filter((a) => a.type === 'bonus').reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+  const monthDeductions = monthAdj.filter((a) => a.type === 'deduction').reduce((acc, a) => acc + (Number(a.amount) || 0), 0);
+
+  const baseSalary = salary;
+  const appliedBonuses = isMonthlyMode ? monthBonuses : totalBonuses;
+  const appliedDeductions = isMonthlyMode ? monthDeductions : totalDeductions;
+  salary = Math.max(0, Math.round(baseSalary + appliedBonuses - appliedDeductions));
+
+  const teacherPayoutsAll = (state.teacherPayouts || []).filter((p) => p.teacherId === teacher.id);
+  const paidOut = teacherPayoutsAll.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const monthPaidOut = teacherPayoutsAll
+    .filter((p) => String(p.date || '').startsWith(monthPrefix))
     .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const effectivePaidOut = isMonthlyMode ? monthPaidOut : paidOut;
 
   return {
     classCount: teacherClasses.length,
@@ -1624,9 +1643,17 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
     totalFees,
     totalPaid,
     remaining: Math.max(0, totalFees - totalPaid),
+    baseSalary,
+    monthBonuses,
+    monthDeductions,
+    appliedBonuses,
+    appliedDeductions,
+    isMonthlyMode,
     salary,
     paidOut,
-    remainingSalary: Math.max(0, salary - paidOut),
+    monthPaidOut,
+    effectivePaidOut,
+    remainingSalary: Math.max(0, salary - effectivePaidOut),
     classes: teacherClasses
   };
 }
@@ -1644,7 +1671,7 @@ function getAllFinanceSummary(refDate = todayISO()) {
   state.teachers.forEach((t) => {
     const st = calculateTeacherStats(t, refDate);
     totalSalaries += st.salary;
-    totalSalariesPaidOut += st.paidOut;
+    totalSalariesPaidOut += st.effectivePaidOut;
     totalDailySalaries += st.dailyEstimatedPay;
   });
   const manualCollected = (state.manualPayments || []).reduce((acc, m) => acc + (Number(m.amount) || 0), 0);
@@ -1660,6 +1687,67 @@ function getAllFinanceSummary(refDate = todayISO()) {
     totalDailySalaries,
     totalExpenses,
     netInstitute: totalCollected - totalSalaries - totalExpenses
+  };
+}
+
+function getFinanceSummaryForMonth(monthFilter = 'all') {
+  if (!monthFilter || monthFilter === 'all') {
+    const fin = getAllFinanceSummary();
+    return {
+      isFiltered: false,
+      monthLabel: 'كامل السجل',
+      payments: state.payments || [],
+      manualPayments: state.manualPayments || [],
+      expenses: state.expenses || [],
+      teacherPayouts: state.teacherPayouts || [],
+      totalCollected: fin.totalCollected,
+      totalExpected: fin.totalExpected,
+      totalExpenses: fin.totalExpenses,
+      totalSalaries: fin.totalSalaries,
+      totalSalariesPaidOut: (state.teacherPayouts || []).reduce((a, p) => a + (Number(p.amount) || 0), 0),
+      netInstitute: fin.netInstitute
+    };
+  }
+
+  const payments = (state.payments || []).filter((p) => String(p.date || '').startsWith(monthFilter));
+  const manualPayments = (state.manualPayments || []).filter((m) => String(m.date || '').startsWith(monthFilter));
+  const expenses = (state.expenses || []).filter((e) => String(e.date || '').startsWith(monthFilter));
+  const teacherPayouts = (state.teacherPayouts || []).filter((tp) => String(tp.date || '').startsWith(monthFilter));
+
+  const studentCollected = payments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const manualCollected = manualPayments.reduce((acc, m) => acc + (Number(m.amount) || 0), 0);
+  const totalCollected = studentCollected + manualCollected;
+  const totalExpenses = expenses.reduce((acc, e) => acc + (Number(e.amount) || 0), 0);
+  const totalSalariesPaidOut = teacherPayouts.reduce((acc, tp) => acc + (Number(tp.amount) || 0), 0);
+
+  const refDate = `${monthFilter}-15`;
+  const academicMonths = Math.max(1, Number(state.settings.academicMonths) || 10);
+  let totalSalaries = 0;
+  state.teachers.forEach((t) => {
+    const st = calculateTeacherStats(t, refDate);
+    if (st.isMonthlyMode) {
+      totalSalaries += st.salary;
+    } else {
+      totalSalaries += Math.max(0, Math.round(st.baseSalary / academicMonths + st.monthBonuses - st.monthDeductions));
+    }
+  });
+
+  // Monthly cash net = collected in month - payouts delivered in month - expenses in month
+  const netInstitute = totalCollected - totalSalariesPaidOut - totalExpenses;
+
+  return {
+    isFiltered: true,
+    monthLabel: monthFilter,
+    payments,
+    manualPayments,
+    expenses,
+    teacherPayouts,
+    totalCollected,
+    totalExpected: 0,
+    totalExpenses,
+    totalSalaries,
+    totalSalariesPaidOut,
+    netInstitute
   };
 }
 
@@ -2108,7 +2196,8 @@ function renderStudentsList() {
                   })()}
                   <div class="item-actions">
                     <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">وصل قبض</button>
-                    <button class="btn btn-sm btn-amber" onclick="openStudentLecturesHistoryModal('${s.id}')">⏱ المحاضرات</button>
+                    <button class="btn btn-sm btn-amber" onclick="openStudentReportCardModal('${s.id}')">📄 تقرير ولي الأمر</button>
+                    <button class="btn btn-sm btn-secondary" onclick="openStudentLecturesHistoryModal('${s.id}')">⏱ المحاضرات</button>
                     <button class="btn btn-sm btn-secondary" onclick="openStudentRegistrationForm('${s.id}')">الاستمارة</button>
                     <button class="btn btn-sm btn-secondary" onclick="openStudentQrCard('${s.id}')">باركود</button>
                     <button class="btn btn-sm btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">واتساب</button>
@@ -2137,6 +2226,229 @@ function exportStudentsCSV() {
   a.download = `students-${todayISO()}.csv`;
   a.click();
   showToast('تم تصدير كشف الطلاب بنجاح', 'success');
+}
+
+function buildStudentReportCardData(studentId, monthFilter = todayISO().slice(0, 7)) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return null;
+  const cls = state.classes.find((c) => c.id === s.classId);
+  const isAll = !monthFilter || monthFilter === 'all';
+
+  // 1. Attendance & Lectures
+  let presentDays = 0;
+  let absentDays = 0;
+  let excusedDays = 0;
+  const lectures = [];
+  let totalLectureMinutes = 0;
+  const byTeacher = new Map();
+
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    const [dStr, cid] = key.split('::');
+    if (!isAll && !String(dStr || '').startsWith(monthFilter)) return;
+    const status = rec?.[studentId];
+    if (!status) return;
+    if (status === 'present') {
+      presentDays += 1;
+      const tIds = getEffectiveTakenByTeacherIds(dStr, cid, studentId);
+      tIds.forEach((tid) => {
+        const t = state.teachers.find((x) => x.id === tid);
+        const durRec = getLectureDurationRec(dStr, cid, studentId, tid);
+        const mins = durRec?.minutes || 0;
+        totalLectureMinutes += mins;
+        const tName = t?.name || 'أستاذ';
+        const prev = byTeacher.get(tid) || { name: tName, subject: t?.subject || '', count: 0, minutes: 0 };
+        prev.count += 1;
+        prev.minutes += mins;
+        byTeacher.set(tid, prev);
+        lectures.push({
+          date: dStr,
+          teacherName: tName,
+          subject: t?.subject || '',
+          minutes: mins,
+          startTime: durRec?.startTime || '',
+          endTime: durRec?.endTime || '',
+          note: durRec?.note || ''
+        });
+      });
+    } else if (status === 'absent') {
+      absentDays += 1;
+    } else if (status === 'excused') {
+      excusedDays += 1;
+    }
+  });
+
+  const totalAttDays = presentDays + absentDays + excusedDays;
+  const attendanceRate = totalAttDays > 0 ? Math.round((presentDays / totalAttDays) * 100) : 100;
+
+  // 2. Exams & Grades
+  const examRows = [];
+  let scorePctSum = 0;
+  (state.exams || []).forEach((ex) => {
+    if (!isAll && !String(ex.date || '').startsWith(monthFilter)) return;
+    const rawScore = ex.scores?.[studentId];
+    if (rawScore === undefined || rawScore === '' || rawScore === null) return;
+    const score = Number(rawScore);
+    const maxScore = Math.max(1, Number(ex.maxScore) || 100);
+    const pct = Math.round((score / maxScore) * 100);
+    scorePctSum += pct;
+    const grade = pct >= 90 ? 'امتياز' : pct >= 80 ? 'جيد جداً' : pct >= 70 ? 'جيد' : pct >= 60 ? 'متوسط' : pct >= 50 ? 'مقبول' : 'يحتاج متابعة';
+    examRows.push({ title: ex.title, type: ex.type || '', date: ex.date, score, maxScore, pct, grade });
+  });
+  examRows.sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  const avgExamPct = examRows.length > 0 ? Math.round(scorePctSum / examRows.length) : null;
+
+  // 3. Financial Status & Period Payments
+  const totalFee = Number(s.totalFee) || 0;
+  const paidAmount = Number(s.paidAmount) || 0;
+  const remaining = Math.max(0, totalFee - paidAmount);
+  const periodPayments = (state.payments || []).filter(
+    (p) => p.studentId === studentId && (isAll || String(p.date || '').startsWith(monthFilter))
+  );
+  const periodPaidSum = periodPayments.reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const instInfo = getStudentInstallmentInfo(s);
+
+  return {
+    student: s,
+    cls,
+    periodLabel: isAll ? 'السنة الدراسية كاملة' : `شهر ${monthFilter}`,
+    monthFilter: isAll ? 'all' : monthFilter,
+    presentDays,
+    absentDays,
+    excusedDays,
+    totalAttDays,
+    attendanceRate,
+    lecturesCount: lectures.length,
+    totalLectureMinutes,
+    teachersSummary: Array.from(byTeacher.values()),
+    examRows,
+    avgExamPct,
+    totalFee,
+    paidAmount,
+    remaining,
+    periodPayments,
+    periodPaidSum,
+    instInfo
+  };
+}
+
+function openStudentReportCardModal(studentId, monthFilter = '') {
+  const curMonth = todayISO().slice(0, 7);
+  const targetFilter = monthFilter || curMonth;
+  const r = buildStudentReportCardData(studentId, targetFilter);
+  if (!r) return;
+  const s = r.student;
+  const attBadgeCls = r.attendanceRate >= 85 ? 'badge-success' : r.attendanceRate >= 65 ? 'badge-warning' : 'badge-danger';
+
+  openModal(
+    `التقرير الشامل لولي الأمر — ${s.name}`,
+    `
+    <div class="finance-filter-bar no-print" style="margin-bottom:10px;">
+      <div class="chip-row" style="margin:0; flex:1;">
+        <button type="button" class="chip ${r.monthFilter === curMonth ? 'active' : ''}" onclick="openStudentReportCardModal('${s.id}', '${curMonth}')">هذا الشهر</button>
+        <button type="button" class="chip ${r.monthFilter === 'all' ? 'active' : ''}" onclick="openStudentReportCardModal('${s.id}', 'all')">كل السنة</button>
+      </div>
+      <input type="month" class="input" style="max-width:172px;" value="${r.monthFilter === 'all' ? curMonth : r.monthFilter}" onchange="openStudentReportCardModal('${s.id}', this.value || 'all')" />
+    </div>
+
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.96rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">تقرير متابعة الطالب • ${escapeHTML(r.periodLabel)}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">تقرير ولي الأمر</span>
+      </div>
+
+      <div class="doc-grid" style="margin-bottom:10px;">
+        <div class="doc-field"><div class="doc-field-label">اسم الطالب</div><div class="doc-field-val">${escapeHTML(s.name)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الصف / الكروب</div><div class="doc-field-val">${escapeHTML(r.cls?.name || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">السنة الدراسية</div><div class="doc-field-val">${escapeHTML(state.settings.academicYearName || '-')}</div></div>
+        <div class="doc-field"><div class="doc-field-label">تاريخ التقرير</div><div class="doc-field-val">${todayISO()}</div></div>
+      </div>
+
+      <div style="font-size:0.78rem; font-weight:800; color:var(--primary); margin:8px 0 5px;">1. الحضور والالتزام والمحاضرات</div>
+      <div class="report-kpi-grid">
+        <div class="report-kpi"><div class="mini-stat-label">أيام الحضور</div><strong style="color:var(--success)">${r.presentDays}</strong></div>
+        <div class="report-kpi"><div class="mini-stat-label">أيام الغياب</div><strong style="color:var(--danger)">${r.absentDays}</strong></div>
+        <div class="report-kpi"><div class="mini-stat-label">نسبة الالتزام</div><span class="badge ${attBadgeCls}">${r.attendanceRate}%</span></div>
+        <div class="report-kpi"><div class="mini-stat-label">المحاضرات / المدة</div><strong style="color:var(--primary)">${r.lecturesCount}${r.totalLectureMinutes > 0 ? ` (${formatMinutesText(r.totalLectureMinutes)})` : ''}</strong></div>
+      </div>
+
+      ${
+        r.teachersSummary.length > 0
+          ? `
+            <div style="margin-top:6px; margin-bottom:8px;">
+              ${r.teachersSummary.map((ts) => `<div class="item-meta" style="display:flex; justify-content:space-between; padding:2px 0;"><span>👨‍🏫 ${escapeHTML(ts.name)}${ts.subject ? ` (${escapeHTML(ts.subject)})` : ''}</span><strong>${ts.count} محاضرة${ts.minutes > 0 ? ` • ${formatMinutesText(ts.minutes)}` : ''}</strong></div>`).join('')}
+            </div>
+          `
+          : ''
+      }
+
+      <div style="font-size:0.78rem; font-weight:800; color:var(--primary); margin:10px 0 5px;">2. الامتحانات والدرجات ${r.avgExamPct !== null ? `(المعدل: ${r.avgExamPct}%)` : ''}</div>
+      ${
+        r.examRows.length === 0
+          ? '<div class="item-meta" style="text-align:center; padding:8px; border:1px dashed var(--border); border-radius:8px;">لا توجد امتحانات مسجّلة خلال هذه الفترة.</div>'
+          : `
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>الامتحان</th>
+                  <th>التاريخ</th>
+                  <th>الدرجة</th>
+                  <th>التقدير</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${r.examRows.map((ex) => `
+                  <tr>
+                    <td>${escapeHTML(ex.title)}</td>
+                    <td>${escapeHTML(ex.date.slice(5))}</td>
+                    <td><strong>${ex.score} / ${ex.maxScore}</strong></td>
+                    <td>${escapeHTML(ex.grade)}</td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          `
+      }
+
+      <div style="font-size:0.78rem; font-weight:800; color:var(--primary); margin:10px 0 5px;">3. الموقف المالي والأقساط</div>
+      <div class="doc-grid">
+        <div class="doc-field"><div class="doc-field-label">القسط الكلي</div><div class="doc-field-val">${formatMoney(r.totalFee)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">إجمالي المدفوع</div><div class="doc-field-val" style="color:var(--success)">${formatMoney(r.paidAmount)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المبلغ المتبقي</div><div class="doc-field-val" style="color:${r.remaining > 0 ? 'var(--danger)' : 'var(--success)'}">${r.remaining > 0 ? formatMoney(r.remaining) : 'خالص ✓'}</div></div>
+        <div class="doc-field"><div class="doc-field-label">${r.monthFilter === 'all' ? 'القسط الشهري' : `المدفوع في ${r.monthFilter}`}</div><div class="doc-field-val">${r.monthFilter === 'all' ? formatMoney(r.instInfo.monthlyAmount) : formatMoney(r.periodPaidSum)}</div></div>
+      </div>
+
+      <div class="doc-signatures">
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+        <div>اطلاع ولي الأمر<div class="sig-line">التوقيع</div></div>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button type="button" class="btn btn-primary" onclick="window.print()">طباعة / حفظ PDF</button>
+      <button type="button" class="btn btn-whatsapp" onclick="sendStudentReportCardWhatsApp('${s.id}', '${escapeHTML(r.monthFilter)}')">إرسال التقرير واتساب</button>
+    </div>
+  `
+  );
+}
+
+function sendStudentReportCardWhatsApp(studentId, monthFilter = '') {
+  const r = buildStudentReportCardData(studentId, monthFilter || todayISO().slice(0, 7));
+  if (!r) return;
+  const s = r.student;
+  const examsBlock = r.examRows.length > 0
+    ? `\n📝 الامتحانات (المعدل ${r.avgExamPct}%):\n${r.examRows.map((ex, i) => `  ${i + 1}. ${ex.title}: ${ex.score}/${ex.maxScore} (${ex.grade})`).join('\n')}`
+    : '\n📝 الامتحانات: لا توجد امتحانات مسجّلة في هذه الفترة';
+  const lecBlock = r.teachersSummary.length > 0
+    ? `\n⏱ المحاضرات (${r.lecturesCount}${r.totalLectureMinutes > 0 ? ` • المجموع: ${formatMinutesText(r.totalLectureMinutes)}` : ''}):\n${r.teachersSummary.map((ts) => `  - ${ts.name}: ${ts.count} محاضرة${ts.minutes > 0 ? ` (${formatMinutesText(ts.minutes)})` : ''}`).join('\n')}`
+    : '';
+  const msg = `تقرير متابعة الطالب - ${state.settings.instituteName}\nالفترة: ${r.periodLabel}\nالطالب: ${s.name}\nالصف: ${r.cls?.name || '-'}\n\n📅 الحضور والالتزام:\n- أيام الحضور: ${r.presentDays} | الغياب: ${r.absentDays} | الإجازة: ${r.excusedDays}\n- نسبة الالتزام: ${r.attendanceRate}%${lecBlock}${examsBlock}\n\n💰 الموقف المالي:\n- القسط الكلي: ${formatMoney(r.totalFee)}\n- المدفوع: ${formatMoney(r.paidAmount)}\n- المتبقي: ${r.remaining > 0 ? formatMoney(r.remaining) : 'مسدد بالكامل ✓'}\n\nمع تمنياتنا بالتوفيق والتفوق!`;
+  openWhatsApp(s.guardianPhone, msg);
 }
 
 function openClassModal(classId = null) {
@@ -2814,6 +3126,7 @@ function renderAttendanceDaily() {
                     <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkIn')">دخول الآن</button>
                     <button class="btn btn-sm btn-amber" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkOut')">خروج الآن</button>
                     <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="openStudentLecturesHistoryModal('${s.id}')">⏱ السجل</button>
+                    <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="openStudentReportCardModal('${s.id}')">📄 تقرير</button>
                     <button class="btn btn-sm btn-whatsapp" style="padding:4px 8px; font-size:0.72rem;" onclick="sendStudentTimeWhatsApp('${s.id}')">واتساب الوقت</button>
                   </div>
                 </div>
@@ -3237,10 +3550,13 @@ function renderStaffAttendanceLog() {
             </div>
           </div>
           ${m.lateMinutes > 0 ? `<div class="item-meta" style="color:var(--danger); font-weight:700; margin-bottom:6px;">⏱ متأخر عن ${formatTime12h(state.settings.shiftStart)} بـ ${formatMinutesText(m.lateMinutes)}</div>` : ''}
+          ${log.note ? `<div class="item-meta" style="margin-bottom:6px;">📝 ${escapeHTML(log.note)}</div>` : ''}
           ${t ? renderDailyStudentsBoxHtml(t.id, log.date, stuInfo, log.id) : ''}
           <div class="item-actions">
             ${isIn && t ? `<button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل خروج الآن</button>` : ''}
-            <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">ملخص واتساب للمدرس</button>
+            <button class="btn btn-sm btn-secondary" onclick="openStaffLogModal('${log.id}')">تعديل الوقت</button>
+            <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">واتساب</button>
+            <button class="btn btn-sm btn-danger" onclick="deleteStaffLog('${log.id}')">حذف</button>
           </div>
         </div>
       `;
@@ -3277,8 +3593,9 @@ function renderStaffAttendanceLog() {
             </div>
             ${renderDailyStudentsBoxHtml(t.id, selectedStaffLogDate, stuInfo)}
             <div class="item-actions">
-              <button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل دخول باركود</button>
-              <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyDirectWhatsApp('${t.id}', '${selectedStaffLogDate}')">ملخص واتساب</button>
+              <button class="btn btn-sm btn-primary" onclick="openStaffLogModal(null, '${t.id}', '${selectedStaffLogDate}')">+ تسجيل دوام يدوي</button>
+              <button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">دخول باركود</button>
+              <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyDirectWhatsApp('${t.id}', '${selectedStaffLogDate}')">واتساب</button>
             </div>
           </div>
         `)
@@ -3290,15 +3607,147 @@ function renderStaffAttendanceLog() {
     ${renderWallQrSyncStatusBanner()}
     <div class="section-header">
       <h2 class="section-title">سجل دوام الكادر</h2>
-      <input type="date" class="input" style="max-width:155px" value="${selectedStaffLogDate}" onchange="selectedStaffLogDate=this.value; renderStaffAttendanceLog()" />
+      <div style="display:flex; align-items:center; gap:6px;">
+        <button type="button" class="btn btn-sm btn-primary" onclick="openStaffLogModal(null, '', '${selectedStaffLogDate}')">+ دوام يدوي</button>
+        <input type="date" class="input" style="max-width:142px" value="${selectedStaffLogDate}" onchange="selectedStaffLogDate=this.value; renderStaffAttendanceLog()" />
+      </div>
     </div>
     ${dailySummaryStrip}
     ${
       logs.length === 0 && activeNoLogTeachers.length === 0
-        ? `<div class="empty-state">لا يوجد سجل دوام أو طلاب مسجّلون بتاريخ ${selectedStaffLogDate}.</div>`
+        ? `<div class="empty-state">لا يوجد سجل دوام أو طلاب مسجّلون بتاريخ ${selectedStaffLogDate}.<br/><button type="button" class="btn btn-sm btn-primary" style="margin-top:8px;" onclick="openStaffLogModal(null, '', '${selectedStaffLogDate}')">+ إضافة دوام يدوي لهذا اليوم</button></div>`
         : `${logsHtml}${noLogCardsHtml}`
     }
   `;
+}
+
+function openStaffLogModal(logId = null, prefillTeacherId = '', prefillDate = selectedStaffLogDate) {
+  if (!state.teachers || state.teachers.length === 0) {
+    showToast('أضف أستاذاً واحداً على الأقل أولاً', 'error');
+    return;
+  }
+  const log = logId ? (state.staffLogs || []).find((l) => l.id === logId) : null;
+  const chosenTeacherId = log?.teacherId || prefillTeacherId || state.teachers[0].id;
+  const chosenDate = log?.date || prefillDate || todayISO();
+  const chosenIn = log?.checkIn || state.settings.shiftStart || '15:00';
+  const chosenOut = log?.checkOut || '';
+
+  openModal(
+    log ? 'تعديل سجل دوام المدرس' : 'إضافة سجل دوام يدوي',
+    `
+    <form onsubmit="saveStaffLogForm(event, '${log?.id || ''}')">
+      <div class="form-group">
+        <label class="form-label">الأستاذ</label>
+        <select required name="teacherId" class="select">
+          ${state.teachers.map((t) => `<option value="${t.id}" ${t.id === chosenTeacherId ? 'selected' : ''}>${escapeHTML(t.name)} (${escapeHTML(t.subject || '')})</option>`).join('')}
+        </select>
+      </div>
+      <div class="form-group">
+        <label class="form-label">التاريخ</label>
+        <input required type="date" name="date" class="input" value="${escapeHTML(chosenDate)}" />
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">وقت الدخول</label>
+          <input required type="time" name="checkIn" class="input" value="${escapeHTML(chosenIn)}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">وقت الخروج (اتركه فارغاً إذا ما زال متواجداً)</label>
+          <input type="time" name="checkOut" class="input" value="${escapeHTML(chosenOut)}" />
+        </div>
+      </div>
+      <div class="form-group">
+        <label class="form-label">ملاحظة (اختياري)</label>
+        <input name="note" class="input" placeholder="مثال: تعديل خروج يدوي / تعويض محاضرة" value="${escapeHTML(log?.note || '')}" />
+      </div>
+      <div style="display:flex; gap:8px;">
+        <button type="submit" class="btn btn-primary" style="flex:1;">${log ? 'حفظ تعديل الوقت' : 'حفظ الدوام اليدوي'}</button>
+        ${log ? `<button type="button" class="btn btn-danger" onclick="deleteStaffLog('${log.id}', true)">حذف</button>` : ''}
+      </div>
+    </form>
+  `
+  );
+}
+
+function saveStaffLogForm(e, logId = '') {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const teacherId = fd.get('teacherId');
+  const dateStr = fd.get('date') || todayISO();
+  const checkIn = String(fd.get('checkIn') || '').trim();
+  const checkOutRaw = String(fd.get('checkOut') || '').trim();
+  const checkOut = checkOutRaw || null;
+  const note = String(fd.get('note') || '').trim();
+
+  if (!teacherId || !checkIn) return;
+  if (checkOut && timeToMinutes(checkOut) < timeToMinutes(checkIn)) {
+    showToast('وقت الخروج يجب أن يكون بعد وقت الدخول', 'error');
+    return;
+  }
+
+  const m = calcShiftMetrics(checkIn, checkOut);
+  const stuDetails = getTeacherDailyStudentDetails(teacherId, dateStr);
+  const stuDurs = stuDetails.items.map((it) => ({
+    studentId: it.studentId,
+    classId: it.classId,
+    name: it.name,
+    minutes: it.minutes,
+    startTime: it.startTime,
+    endTime: it.endTime
+  }));
+
+  if (!state.staffLogs) state.staffLogs = [];
+  let targetLog = logId ? state.staffLogs.find((l) => l.id === logId) : null;
+  if (targetLog) {
+    targetLog.teacherId = teacherId;
+    targetLog.date = dateStr;
+    targetLog.checkIn = checkIn;
+    targetLog.checkOut = checkOut;
+    targetLog.workedMinutes = checkOut ? m.workedMinutes : 0;
+    targetLog.lateMinutes = m.lateMinutes;
+    targetLog.studentsCount = stuDetails.count;
+    targetLog.studentsNames = stuDetails.names;
+    targetLog.studentsDurations = stuDurs;
+    targetLog.totalLectureMinutes = stuDetails.totalLectureMinutes || 0;
+    targetLog.note = note;
+  } else {
+    targetLog = {
+      id: uid('log'),
+      teacherId,
+      date: dateStr,
+      checkIn,
+      checkOut,
+      workedMinutes: checkOut ? m.workedMinutes : 0,
+      lateMinutes: m.lateMinutes,
+      studentsCount: stuDetails.count,
+      studentsNames: stuDetails.names,
+      studentsDurations: stuDurs,
+      totalLectureMinutes: stuDetails.totalLectureMinutes || 0,
+      note,
+      manual: true
+    };
+    state.staffLogs.unshift(targetLog);
+  }
+
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (t) {
+    targetLog.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
+  }
+
+  selectedStaffLogDate = dateStr;
+  saveState();
+  closeModal();
+  showToast(logId ? 'تم تحديث سجل الدوام وإعادة حساب الراتب اليومي ✓' : 'تمت إضافة سجل الدوام اليدوي بنجاح ✓', 'success');
+  renderCurrentView();
+}
+
+function deleteStaffLog(logId, fromModal = false) {
+  if (!confirm('هل تريد حذف سجل الدوام هذا؟ سيتم تحديث حساب الساعات والراتب تلقائياً.')) return;
+  state.staffLogs = (state.staffLogs || []).filter((l) => l.id !== logId);
+  saveState();
+  if (fromModal) closeModal();
+  showToast('تم حذف سجل الدوام', 'success');
+  renderCurrentView();
 }
 
 function getSalaryModeLabel(t) {
@@ -3324,10 +3773,11 @@ function getSalaryModeHint(mode) {
 function renderStaffSalaries() {
   const container = document.getElementById('staff-sub-content');
   const fin = getAllFinanceSummary(selectedSalaryDate);
+  const salaryMonth = String(selectedSalaryDate || todayISO()).slice(0, 7);
 
   container.innerHTML = `
     <div class="card-hero" style="padding:14px 16px;">
-      <div class="hero-label">إجمالي رواتب الكادر المستحقة • الدوام ${formatTime12h(state.settings.shiftStart)}-${formatTime12h(state.settings.shiftEnd)}</div>
+      <div class="hero-label">إجمالي رواتب الكادر المستحقة • شهر ${salaryMonth}</div>
       <div class="hero-value" style="margin-bottom:6px">${formatMoney(fin.totalSalaries)}</div>
       <div class="hero-row" style="grid-template-columns:repeat(3, 1fr);">
         <div>
@@ -3354,6 +3804,10 @@ function renderStaffSalaries() {
         const st = calculateTeacherStats(t, selectedSalaryDate);
         const ruleText = getSalaryModeLabel(t);
         const monthHoursMins = t.salaryMode === 'lecture_hourly' ? st.monthlyLectureMinutes : st.effectiveHourlyMinutesMonth;
+        const adjBadges = [
+          st.appliedBonuses > 0 ? `<span class="badge badge-success">+ مكافآت ${formatMoney(st.appliedBonuses)}</span>` : '',
+          st.appliedDeductions > 0 ? `<span class="badge badge-danger">- خصومات ${formatMoney(st.appliedDeductions)}</span>` : ''
+        ].filter(Boolean).join(' ');
         return `
           <div class="item-card">
             <div class="item-top">
@@ -3373,6 +3827,7 @@ function renderStaffSalaries() {
               </div>
               <strong class="daily-pay-amount">${formatMoney(st.dailyEstimatedPay)}</strong>
             </div>
+            ${adjBadges ? `<div style="display:flex; flex-wrap:wrap; gap:5px; margin-bottom:6px;">${adjBadges}</div>` : ''}
             <div class="item-stats">
               <div>
                 <div class="mini-stat-label">طلاب اليوم / الكل</div>
@@ -3392,7 +3847,9 @@ function renderStaffSalaries() {
             </div>
             ${renderDailyStudentsBoxHtml(t.id, selectedSalaryDate, getTeacherDailyStudentDetails(t.id, selectedSalaryDate))}
             <div class="item-actions">
-              <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب / وصل صرف</button>
+              <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب</button>
+              <button class="btn btn-sm btn-amber" onclick="openTeacherMonthlySlipModal('${t.id}', '${salaryMonth}')">📄 كشف شهري</button>
+              <button class="btn btn-sm btn-secondary" onclick="openTeacherAdjustmentModal('${t.id}')">± مكافأة / خصم</button>
               <button class="btn btn-sm btn-secondary" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>
             </div>
           </div>
@@ -3402,15 +3859,270 @@ function renderStaffSalaries() {
   `;
 }
 
+function openTeacherAdjustmentModal(teacherId) {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const list = (state.teacherAdjustments || [])
+    .filter((a) => a.teacherId === teacherId)
+    .sort((a, b) => String(b.date || '').localeCompare(String(a.date || '')));
+  const st = calculateTeacherStats(t, selectedSalaryDate);
+
+  openModal(
+    `المكافآت والخصومات: ${t.name}`,
+    `
+    <div class="card" style="background:var(--surface-muted); margin-bottom:10px;">
+      <div class="item-meta">الراتب الأساسي: <strong>${formatMoney(st.baseSalary)}</strong> • المكافآت: <strong style="color:var(--success)">+ ${formatMoney(st.appliedBonuses)}</strong> • الخصومات: <strong style="color:var(--danger)">- ${formatMoney(st.appliedDeductions)}</strong> • الصافي: <strong style="color:var(--primary)">${formatMoney(st.salary)}</strong></div>
+    </div>
+
+    <form onsubmit="saveTeacherAdjustmentForm(event, '${t.id}')" style="margin-bottom:14px;">
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">النوع</label>
+          <select name="type" class="select">
+            <option value="bonus">مكافأة / حافز (+)</option>
+            <option value="deduction">خصم / استقطاع (-)</option>
+          </select>
+        </div>
+        <div class="form-group">
+          <label class="form-label">المبلغ (د.ع)</label>
+          <input required type="number" min="1" name="amount" class="input" placeholder="مثال: 10000" />
+        </div>
+      </div>
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">التاريخ</label>
+          <input required type="date" name="date" class="input" value="${escapeHTML(selectedSalaryDate || todayISO())}" />
+        </div>
+        <div class="form-group">
+          <label class="form-label">السبب / البيان</label>
+          <input required name="note" class="input" placeholder="مثال: التزام / تأخير / حصة إضافية" />
+        </div>
+      </div>
+      <button type="submit" class="btn btn-primary btn-block">حفظ الإضافة وتحديث الراتب</button>
+    </form>
+
+    <div class="section-header" style="margin-top:8px;">
+      <h3 class="section-title" style="font-size:0.86rem;">سجل المكافآت والخصومات (${list.length})</h3>
+    </div>
+    ${
+      list.length === 0
+        ? '<div class="empty-state" style="padding:14px;">لا توجد مكافآت أو خصومات مسجّلة لهذا الأستاذ.</div>'
+        : list
+            .map((a) => `
+              <div class="att-row">
+                <div>
+                  <div class="item-title" style="font-size:0.85rem;">${escapeHTML(a.note || (a.type === 'bonus' ? 'مكافأة' : 'خصم'))}</div>
+                  <div class="item-meta">${escapeHTML(a.date)} • ${a.type === 'bonus' ? 'مكافأة / حافز' : 'خصم / استقطاع'}</div>
+                </div>
+                <div style="display:flex; align-items:center; gap:6px;">
+                  <span class="badge ${a.type === 'bonus' ? 'badge-success' : 'badge-danger'}">${a.type === 'bonus' ? '+' : '-'} ${formatMoney(a.amount)}</span>
+                  <button type="button" class="btn btn-sm btn-danger" onclick="deleteTeacherAdjustment('${a.id}', '${t.id}')">حذف</button>
+                </div>
+              </div>
+            `)
+            .join('')
+    }
+  `
+  );
+}
+
+function saveTeacherAdjustmentForm(e, teacherId) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const type = fd.get('type') === 'deduction' ? 'deduction' : 'bonus';
+  const amount = Math.max(0, Math.round(Number(fd.get('amount')) || 0));
+  const date = fd.get('date') || todayISO();
+  const note = String(fd.get('note') || '').trim();
+  if (amount <= 0) return;
+
+  if (!state.teacherAdjustments) state.teacherAdjustments = [];
+  state.teacherAdjustments.unshift({
+    id: uid('adj'),
+    teacherId,
+    type,
+    amount,
+    date,
+    note
+  });
+  saveState();
+  showToast(type === 'bonus' ? `تمت إضافة مكافأة ${formatMoney(amount)} ✓` : `تم تسجيل خصم ${formatMoney(amount)} ✓`, 'success');
+  renderCurrentView();
+  openTeacherAdjustmentModal(teacherId);
+}
+
+function deleteTeacherAdjustment(adjId, teacherId) {
+  if (!confirm('حذف هذه المكافأة / الخصم؟')) return;
+  state.teacherAdjustments = (state.teacherAdjustments || []).filter((a) => a.id !== adjId);
+  saveState();
+  showToast('تم الحذف وتحديث صافي الراتب');
+  renderCurrentView();
+  if (teacherId) openTeacherAdjustmentModal(teacherId);
+}
+
+function buildTeacherMonthlyDaysBreakdown(teacher, monthStr) {
+  const datesSet = new Set();
+  (state.staffLogs || []).forEach((l) => {
+    if (l.teacherId === teacher.id && String(l.date || '').startsWith(monthStr)) {
+      datesSet.add(l.date);
+    }
+  });
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    const [dStr, cid] = key.split('::');
+    if (!String(dStr || '').startsWith(monthStr)) return;
+    Object.entries(rec || {}).forEach(([sid, status]) => {
+      if (status === 'present' && getEffectiveTakenByTeacherIds(dStr, cid, sid).includes(teacher.id)) {
+        datesSet.add(dStr);
+      }
+    });
+  });
+
+  const sortedDates = Array.from(datesSet).sort();
+  return sortedDates.map((d) => {
+    const dayLogs = (state.staffLogs || []).filter((l) => l.teacherId === teacher.id && l.date === d);
+    const stuDet = getTeacherDailyStudentDetails(teacher.id, d);
+    const stDay = calculateTeacherStats(teacher, d);
+    const firstLog = dayLogs[0] || null;
+    const timeText = firstLog
+      ? `${formatTime12h(firstLog.checkIn)} – ${firstLog.checkOut ? formatTime12h(firstLog.checkOut) : 'متواجد'}`
+      : 'بدون باركود';
+    return {
+      date: d,
+      timeText,
+      studentsCount: stDay.dailyStudentCount,
+      lectureMinutes: stDay.dailyLectureMinutes,
+      workedMinutes: stDay.workedMinutesToday,
+      dailyPay: stDay.dailyEstimatedPay
+    };
+  });
+}
+
+function openTeacherMonthlySlipModal(teacherId, monthStr = '') {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const targetMonth = monthStr || String(selectedSalaryDate || todayISO()).slice(0, 7);
+  const refDate = `${targetMonth}-15`;
+  const st = calculateTeacherStats(t, refDate);
+  const daysRows = buildTeacherMonthlyDaysBreakdown(t, targetMonth);
+  const monthAdj = (state.teacherAdjustments || []).filter(
+    (a) => a.teacherId === t.id && String(a.date || '').startsWith(targetMonth)
+  );
+  const monthPayouts = (state.teacherPayouts || []).filter(
+    (p) => p.teacherId === t.id && String(p.date || '').startsWith(targetMonth)
+  );
+  const hoursTotalMins = t.salaryMode === 'lecture_hourly' ? st.monthlyLectureMinutes : st.effectiveHourlyMinutesMonth;
+
+  openModal(
+    `كشف راتب شهري — ${t.name}`,
+    `
+    <div class="toolbar no-print" style="margin-bottom:10px; align-items:center;">
+      <label class="form-label" style="margin:0; white-space:nowrap;">اختر الشهر:</label>
+      <input type="month" class="input" value="${escapeHTML(targetMonth)}" onchange="openTeacherMonthlySlipModal('${t.id}', this.value)" />
+    </div>
+
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.96rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">كشف راتب شهري • شهر ${escapeHTML(targetMonth)}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">كشف راتب</span>
+      </div>
+
+      <div class="doc-grid" style="margin-bottom:10px;">
+        <div class="doc-field"><div class="doc-field-label">الأستاذ</div><div class="doc-field-val">${escapeHTML(t.name)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المادة</div><div class="doc-field-val">${escapeHTML(t.subject || '-')}</div></div>
+        <div class="doc-field full"><div class="doc-field-label">نظام الحساب</div><div class="doc-field-val">${escapeHTML(getSalaryModeLabel(t))}</div></div>
+        <div class="doc-field"><div class="doc-field-label">أيام الدوام</div><div class="doc-field-val">${st.daysWorkedMonth} يوم</div></div>
+        <div class="doc-field"><div class="doc-field-label">ساعات الدوام / المحاضرات</div><div class="doc-field-val">${formatMinutesText(hoursTotalMins)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الراتب الأساسي</div><div class="doc-field-val">${formatMoney(st.baseSalary)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المكافآت / الخصومات</div><div class="doc-field-val"><span style="color:var(--success)">+${formatMoney(st.monthBonuses)}</span> / <span style="color:var(--danger)">-${formatMoney(st.monthDeductions)}</span></div></div>
+        <div class="doc-field"><div class="doc-field-label">المستلم / السلف (${targetMonth})</div><div class="doc-field-val">${formatMoney(st.monthPaidOut)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الصافي المستحق المتبقي</div><div class="doc-field-val" style="color:var(--primary); font-size:0.95rem;">${formatMoney(st.remainingSalary)}</div></div>
+      </div>
+
+      <div style="font-size:0.78rem; font-weight:800; color:var(--primary); margin-bottom:5px;">تفصيل الأيام خلال شهر ${escapeHTML(targetMonth)} (${daysRows.length} يوم)</div>
+      ${
+        daysRows.length === 0
+          ? '<div class="item-meta" style="text-align:center; padding:8px; border:1px dashed var(--border); border-radius:8px;">لا توجد أيام دوام أو طلاب مسجّلون في هذا الشهر.</div>'
+          : `
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>التاريخ</th>
+                  <th>الدوام</th>
+                  <th>الطلاب / المدة</th>
+                  <th>اليومية</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${daysRows.map((r) => `
+                  <tr>
+                    <td>${escapeHTML(r.date.slice(5))}</td>
+                    <td>${escapeHTML(r.timeText)}</td>
+                    <td>${r.studentsCount} ط${r.lectureMinutes > 0 ? ` • ${formatMinutesText(r.lectureMinutes)}` : ''}</td>
+                    <td><strong>${formatMoney(r.dailyPay)}</strong></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          `
+      }
+
+      ${
+        monthAdj.length > 0
+          ? `
+            <div style="font-size:0.76rem; font-weight:800; color:var(--primary); margin:10px 0 4px;">المكافآت والخصومات</div>
+            ${monthAdj.map((a) => `<div class="item-meta" style="display:flex; justify-content:space-between; padding:2px 0;"><span>${escapeHTML(a.date)} • ${escapeHTML(a.note)}</span><strong style="color:${a.type === 'bonus' ? 'var(--success)' : 'var(--danger)'}">${a.type === 'bonus' ? '+' : '-'} ${formatMoney(a.amount)}</strong></div>`).join('')}
+          `
+          : ''
+      }
+
+      ${
+        monthPayouts.length > 0
+          ? `
+            <div style="font-size:0.76rem; font-weight:800; color:var(--primary); margin:10px 0 4px;">الدفعات والسلف المسلمة</div>
+            ${monthPayouts.map((p) => `<div class="item-meta" style="display:flex; justify-content:space-between; padding:2px 0;"><span>${escapeHTML(p.date)} • ${escapeHTML(p.type)} (${escapeHTML(p.note || p.paymentMethod)})</span><strong>${formatMoney(p.amount)}</strong></div>`).join('')}
+          `
+          : ''
+      }
+
+      <div class="doc-signatures">
+        <div>توقيع الأستاذ<div class="sig-line">الاسم والتوقيع</div></div>
+        <div>إدارة المعهد<div class="sig-line">الختم والتوقيع</div></div>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button type="button" class="btn btn-primary" onclick="window.print()">طباعة كشف الراتب</button>
+      <button type="button" class="btn btn-whatsapp" onclick="sendTeacherMonthlySlipWhatsApp('${t.id}', '${escapeHTML(targetMonth)}')">إرسال واتساب</button>
+    </div>
+    <button type="button" class="btn btn-secondary btn-block no-print" style="margin-top:8px;" onclick="openTeacherAdjustmentModal('${t.id}')">± إضافة مكافأة أو خصم</button>
+  `
+  );
+}
+
+function sendTeacherMonthlySlipWhatsApp(teacherId, monthStr) {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const targetMonth = monthStr || todayISO().slice(0, 7);
+  const st = calculateTeacherStats(t, `${targetMonth}-15`);
+  const hoursTotalMins = t.salaryMode === 'lecture_hourly' ? st.monthlyLectureMinutes : st.effectiveHourlyMinutesMonth;
+  const msg = `كشف راتب شهري - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالشهر: ${targetMonth}\n- نظام الحساب: ${getSalaryModeLabel(t)}\n- أيام الدوام: ${st.daysWorkedMonth} يوم\n- مجموع الساعات: ${formatMinutesText(hoursTotalMins)}\n- حضور الطلاب بالشهر: ${st.monthlyPresentStudentVisits}\n- الراتب الأساسي: ${formatMoney(st.baseSalary)}${st.monthBonuses > 0 ? `\n- المكافآت: + ${formatMoney(st.monthBonuses)}` : ''}${st.monthDeductions > 0 ? `\n- الخصومات: - ${formatMoney(st.monthDeductions)}` : ''}\n- صافي الراتب المستحق: ${formatMoney(st.salary)}\n- المستلم / السلف: ${formatMoney(st.effectivePaidOut)}\n- المتبقي الصافي: ${formatMoney(st.remainingSalary)}\nمع التقدير لجهودكم!`;
+  openWhatsApp(t.phone, msg);
+}
+
 function openTeacherPayoutModal(teacherId) {
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
-  const st = calculateTeacherStats(t);
+  const st = calculateTeacherStats(t, selectedSalaryDate);
   openModal(
     `تسليم راتب / سلفة: ${t.name}`,
     `
     <div class="card" style="background:var(--surface-muted)">
-      <div class="item-meta">المستحق الكلي: <strong>${formatMoney(st.salary)}</strong> • المستلم سابقاً: ${formatMoney(st.paidOut)} • المتبقي: <strong style="color:var(--primary)">${formatMoney(st.remainingSalary)}</strong></div>
+      <div class="item-meta">الأساسي: <strong>${formatMoney(st.baseSalary)}</strong>${st.appliedBonuses > 0 ? ` • مكافآت: <strong style="color:var(--success)">+${formatMoney(st.appliedBonuses)}</strong>` : ''}${st.appliedDeductions > 0 ? ` • خصومات: <strong style="color:var(--danger)">-${formatMoney(st.appliedDeductions)}</strong>` : ''}<br/>الصافي المستحق: <strong>${formatMoney(st.salary)}</strong> • المستلم سابقاً: ${formatMoney(st.effectivePaidOut)} • المتبقي: <strong style="color:var(--primary)">${formatMoney(st.remainingSalary)}</strong></div>
     </div>
     <form onsubmit="saveTeacherPayoutForm(event, '${t.id}')">
       <div class="form-row">
@@ -4102,25 +4814,39 @@ function openQrScannerModal() {
    5. FINANCE: المدفوعات (وصولات الاستلام والقبض) + المصروفات (منفصلة)
    ========================================================================== */
 function renderFinanceView() {
-  const fin = getAllFinanceSummary();
+  const fin = getFinanceSummaryForMonth(selectedFinanceMonth);
   const alerts = getDueInstallmentAlerts();
-  const totalPaymentsCount = state.payments.length + (state.manualPayments || []).length;
+  const totalPaymentsCount = fin.payments.length + fin.manualPayments.length;
+  const curMonth = todayISO().slice(0, 7);
   const el = document.getElementById('view-finance');
 
   el.innerHTML = `
+    <div class="finance-filter-bar">
+      <div class="chip-row" style="margin:0; flex:1;">
+        <button type="button" class="chip ${selectedFinanceMonth === 'all' ? 'active' : ''}" onclick="selectedFinanceMonth='all'; renderFinanceView()">كل السجل</button>
+        <button type="button" class="chip ${selectedFinanceMonth === curMonth ? 'active' : ''}" onclick="selectedFinanceMonth='${curMonth}'; renderFinanceView()">هذا الشهر</button>
+      </div>
+      <input type="month" class="input" style="max-width:172px;" value="${selectedFinanceMonth === 'all' ? curMonth : selectedFinanceMonth}" onchange="selectedFinanceMonth=this.value || 'all'; renderFinanceView()" />
+    </div>
+
     <div class="card-hero">
-      <div class="hero-label">صافي ربح المعهد (المدفوعات المحصلة - الرواتب - المصروفات)</div>
+      <div class="hero-label">${fin.isFiltered ? `صافي شهر ${fin.monthLabel} (الوارد - الرواتب المسلمة - المصروفات)` : 'صافي ربح المعهد (المدفوعات المحصلة - الرواتب - المصروفات)'}</div>
       <div class="hero-value">${formatMoney(fin.netInstitute)}</div>
       <div class="hero-row">
         <div>
-          <div class="hero-mini-label">إجمالي المدفوعات (الوارد)</div>
+          <div class="hero-mini-label">${fin.isFiltered ? `وارد شهر ${fin.monthLabel}` : 'إجمالي المدفوعات (الوارد)'}</div>
           <div class="hero-mini-val">${formatMoney(fin.totalCollected)}</div>
         </div>
         <div>
-          <div class="hero-mini-label">نسبة التحصيل</div>
-          <div class="hero-mini-val">${fin.totalExpected ? Math.round((fin.totalCollected / fin.totalExpected) * 100) : 0}%</div>
+          <div class="hero-mini-label">${fin.isFiltered ? 'المصروف للكوادر (سندات)' : 'نسبة التحصيل'}</div>
+          <div class="hero-mini-val">${fin.isFiltered ? formatMoney(fin.totalSalariesPaidOut) : `${fin.totalExpected ? Math.round((fin.totalCollected / fin.totalExpected) * 100) : 0}%`}</div>
         </div>
       </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px; margin-bottom:10px;">
+      <button type="button" class="btn btn-sm btn-primary" onclick="openFinanceMonthlyReportModal()">📄 تقرير مالي للطباعة</button>
+      <button type="button" class="btn btn-sm btn-secondary" onclick="exportFinanceCSV()">📥 تصدير Excel (CSV)</button>
     </div>
 
     ${
@@ -4139,18 +4865,18 @@ function renderFinanceView() {
 
     <div class="stats-grid">
       <div class="stat-card">
-        <div class="stat-label">رواتب الكادر</div>
+        <div class="stat-label">${fin.isFiltered ? `رواتب الكادر (${fin.monthLabel})` : 'رواتب الكادر'}</div>
         <div class="stat-value" style="color:var(--primary)">${formatMoney(fin.totalSalaries)}</div>
       </div>
       <div class="stat-card">
-        <div class="stat-label">المصروفات</div>
+        <div class="stat-label">${fin.isFiltered ? `المصروفات (${fin.monthLabel})` : 'المصروفات'}</div>
         <div class="stat-value" style="color:var(--danger)">${formatMoney(fin.totalExpenses)}</div>
       </div>
     </div>
 
     <div class="segmented">
       <button class="seg-btn ${financeSubTab === 'payments' ? 'active' : ''}" onclick="financeSubTab='payments'; renderFinanceView()">المدفوعات (${totalPaymentsCount})</button>
-      <button class="seg-btn ${financeSubTab === 'expenses' ? 'active' : ''}" onclick="financeSubTab='expenses'; renderFinanceView()">المصروفات (${state.expenses.length})</button>
+      <button class="seg-btn ${financeSubTab === 'expenses' ? 'active' : ''}" onclick="financeSubTab='expenses'; renderFinanceView()">المصروفات (${fin.expenses.length})</button>
     </div>
 
     <div id="finance-sub-content"></div>
@@ -4158,15 +4884,16 @@ function renderFinanceView() {
 
   const sub = document.getElementById('finance-sub-content');
   if (financeSubTab === 'payments') {
-    const manualList = state.manualPayments || [];
+    const manualList = fin.manualPayments;
+    const payList = fin.payments;
     sub.innerHTML = `
       <div class="section-header">
-        <h2 class="section-title">المدفوعات (وصولات الاستلام والقبض)</h2>
+        <h2 class="section-title">المدفوعات (${fin.monthLabel})</h2>
         <button class="btn btn-sm btn-primary" onclick="openNewPaymentReceiptModal()">+ وصل استلام / قبض</button>
       </div>
       ${
-        manualList.length === 0 && state.payments.length === 0
-          ? '<div class="empty-state">لا توجد مدفوعات أو وصولات قبض مسجلة بعد.</div>'
+        manualList.length === 0 && payList.length === 0
+          ? `<div class="empty-state">لا توجد مدفوعات أو وصولات قبض مسجّلة ${fin.isFiltered ? `في شهر ${fin.monthLabel}` : 'بعد'}.</div>`
           : `
             ${manualList.map((m) => `
               <div class="att-row">
@@ -4181,7 +4908,7 @@ function renderFinanceView() {
                 </div>
               </div>
             `).join('')}
-            ${state.payments.slice(0, 30).map((p) => {
+            ${payList.slice(0, 50).map((p) => {
               const s = state.students.find((st) => st.id === p.studentId);
               return `
                 <div class="att-row">
@@ -4199,12 +4926,12 @@ function renderFinanceView() {
           `
       }
       ${
-        (state.teacherPayouts || []).length > 0
+        fin.teacherPayouts.length > 0
           ? `
           <div class="section-header" style="margin-top:16px;">
-            <h2 class="section-title">سندات رواتب وسلف الكادر</h2>
+            <h2 class="section-title">سندات رواتب وسلف الكادر (${fin.teacherPayouts.length})</h2>
           </div>
-          ${state.teacherPayouts.slice(0, 15).map((tp) => {
+          ${fin.teacherPayouts.slice(0, 30).map((tp) => {
             const t = state.teachers.find((x) => x.id === tp.teacherId);
             return `
               <div class="att-row">
@@ -4226,13 +4953,13 @@ function renderFinanceView() {
   } else {
     sub.innerHTML = `
       <div class="section-header">
-        <h2 class="section-title">المصروفات</h2>
+        <h2 class="section-title">المصروفات (${fin.monthLabel})</h2>
         <button class="btn btn-sm btn-primary" onclick="openExpenseModal()">+ مصروف جديد</button>
       </div>
       ${
-        state.expenses.length === 0
-          ? '<div class="empty-state">لا توجد مصروفات مسجلة.</div>'
-          : state.expenses
+        fin.expenses.length === 0
+          ? `<div class="empty-state">لا توجد مصروفات مسجّلة ${fin.isFiltered ? `في شهر ${fin.monthLabel}` : ''}.</div>`
+          : fin.expenses
               .map((ex) => `
                 <div class="att-row">
                   <div>
@@ -4250,6 +4977,109 @@ function renderFinanceView() {
       }
     `;
   }
+}
+
+function exportFinanceCSV() {
+  const fin = getFinanceSummaryForMonth(selectedFinanceMonth);
+  const headers = ['النوع', 'التاريخ', 'رقم الوصل/السند', 'الاسم / الجهة', 'طريقة الدفع / التصنيف', 'البيان', 'المبلغ (د.ع)'];
+  const rows = [];
+  fin.payments.forEach((p) => {
+    const s = state.students.find((x) => x.id === p.studentId);
+    rows.push(['وارد - قسط طالب', p.date, p.receiptNo || '', s?.name || 'طالب', p.paymentMethod || 'نقدي', p.note || '', Number(p.amount) || 0]);
+  });
+  fin.manualPayments.forEach((m) => {
+    rows.push(['وارد - دفعة عامة', m.date, m.receiptNo || '', m.payerName || '', m.paymentMethod || 'نقدي', m.note || '', Number(m.amount) || 0]);
+  });
+  fin.teacherPayouts.forEach((tp) => {
+    const t = state.teachers.find((x) => x.id === tp.teacherId);
+    rows.push([`صرف - ${tp.type}`, tp.date, tp.voucherNo || '', t?.name || 'أستاذ', tp.paymentMethod || 'نقدي', tp.note || '', -(Number(tp.amount) || 0)]);
+  });
+  fin.expenses.forEach((ex) => {
+    rows.push(['مصروف معهد', ex.date, ex.voucherNo || '', ex.recipient || ex.title, ex.category || '', ex.title || '', -(Number(ex.amount) || 0)]);
+  });
+  rows.sort((a, b) => String(b[1] || '').localeCompare(String(a[1] || '')));
+  rows.push(['الإجمالي الصافي', fin.monthLabel, '', '', '', `الوارد: ${fin.totalCollected} | المصروفات: ${fin.totalExpenses} | رواتب مسلمة: ${fin.totalSalariesPaidOut}`, fin.netInstitute]);
+
+  const csv = '\uFEFF' + [headers, ...rows].map((r) => r.map((v) => `"${String(v ?? '').replace(/"/g, '""')}"`).join(',')).join('\n');
+  const blob = new Blob([csv], { type: 'text/csv;charset=utf-8;' });
+  const a = document.createElement('a');
+  a.href = URL.createObjectURL(blob);
+  a.download = `finance-${selectedFinanceMonth === 'all' ? todayISO() : selectedFinanceMonth}.csv`;
+  a.click();
+  showToast('تم تصدير الكشف المالي بنجاح ✓', 'success');
+}
+
+function openFinanceMonthlyReportModal() {
+  const fin = getFinanceSummaryForMonth(selectedFinanceMonth);
+  const targetMonth = selectedFinanceMonth === 'all' ? todayISO().slice(0, 7) : selectedFinanceMonth;
+  const teacherRows = state.teachers.map((t) => {
+    const st = calculateTeacherStats(t, `${targetMonth}-15`);
+    return { name: t.name, subject: t.subject, salary: st.salary, paid: st.effectivePaidOut, rem: st.remainingSalary };
+  });
+
+  openModal(
+    `التقرير المالي — ${fin.monthLabel}`,
+    `
+    <div class="official-doc">
+      <div class="doc-header">
+        <div class="doc-brand">
+          <div class="doc-logo">${getInstituteLogoHtml(26)}</div>
+          <div>
+            <div style="font-weight:800; font-size:0.96rem; color:var(--primary);">${escapeHTML(state.settings.instituteName)}</div>
+            <div style="font-size:0.72rem; color:var(--text-muted);">التقرير المالي الشامل • الفترة: ${escapeHTML(fin.monthLabel)}</div>
+          </div>
+        </div>
+        <span class="doc-title-badge">تقرير مالي</span>
+      </div>
+
+      <div class="doc-grid" style="margin-bottom:10px;">
+        <div class="doc-field"><div class="doc-field-label">إجمالي الوارد (${fin.payments.length + fin.manualPayments.length} وصل)</div><div class="doc-field-val" style="color:var(--success)">${formatMoney(fin.totalCollected)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">المصروفات (${fin.expenses.length} قيد)</div><div class="doc-field-val" style="color:var(--danger)">${formatMoney(fin.totalExpenses)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">الرواتب والسلف المسلمة (${fin.teacherPayouts.length})</div><div class="doc-field-val">${formatMoney(fin.totalSalariesPaidOut)}</div></div>
+        <div class="doc-field"><div class="doc-field-label">رواتب الكادر المستحقة</div><div class="doc-field-val">${formatMoney(fin.totalSalaries)}</div></div>
+        <div class="doc-field full"><div class="doc-field-label">الصافي المالي للفترة</div><div class="doc-field-val" style="color:var(--primary); font-size:1.05rem;">${formatMoney(fin.netInstitute)}</div></div>
+      </div>
+
+      ${
+        teacherRows.length > 0
+          ? `
+            <div style="font-size:0.78rem; font-weight:800; color:var(--primary); margin-bottom:5px;">ملخص رواتب الكادر (${escapeHTML(targetMonth)})</div>
+            <table class="report-table">
+              <thead>
+                <tr>
+                  <th>الأستاذ</th>
+                  <th>المستحق</th>
+                  <th>المستلم</th>
+                  <th>المتبقي</th>
+                </tr>
+              </thead>
+              <tbody>
+                ${teacherRows.map((r) => `
+                  <tr>
+                    <td>${escapeHTML(r.name)}</td>
+                    <td>${formatMoney(r.salary)}</td>
+                    <td>${formatMoney(r.paid)}</td>
+                    <td><strong>${formatMoney(r.rem)}</strong></td>
+                  </tr>
+                `).join('')}
+              </tbody>
+            </table>
+          `
+          : ''
+      }
+
+      <div class="doc-signatures">
+        <div>المحاسبة / الإدارة<div class="sig-line">الختم والتوقيع</div></div>
+        <div>تاريخ التقرير<div class="sig-line">${todayISO()}</div></div>
+      </div>
+    </div>
+
+    <div style="display:grid; grid-template-columns:1fr 1fr; gap:8px;" class="no-print">
+      <button type="button" class="btn btn-primary" onclick="window.print()">طباعة التقرير</button>
+      <button type="button" class="btn btn-secondary" onclick="exportFinanceCSV()">تصدير Excel</button>
+    </div>
+  `
+  );
 }
 
 function openNewPaymentReceiptModal() {
@@ -4711,6 +5541,7 @@ function importBackup(e) {
         ...def,
         ...parsed,
         settings: { ...def.settings, ...(parsed.settings || {}) },
+        teacherAdjustments: parsed.teacherAdjustments || [],
         attendanceTimes: parsed.attendanceTimes || {},
         attendanceTeachers: parsed.attendanceTeachers || {},
         attendanceDurations: parsed.attendanceDurations || {}
@@ -4738,6 +5569,7 @@ function clearAllData() {
     manualPayments: [],
     notifications: [],
     teacherPayouts: [],
+    teacherAdjustments: [],
     attendance: {},
     attendanceTimes: {},
     attendanceTeachers: {},

@@ -1637,6 +1637,56 @@ html, body {
   white-space: nowrap;
 }
 
+/* Monthly Filter Bar & Printable Report Tables */
+.finance-filter-bar {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  margin-bottom: 10px;
+  flex-wrap: wrap;
+}
+
+.report-table {
+  width: 100%;
+  border-collapse: collapse;
+  font-size: 0.72rem;
+  margin-top: 4px;
+  margin-bottom: 6px;
+}
+
+.report-table th,
+.report-table td {
+  border: 1px solid var(--border);
+  padding: 5px 6px;
+  text-align: right;
+}
+
+.report-table th {
+  background: var(--surface-muted);
+  color: var(--primary-text);
+  font-weight: 800;
+}
+
+.report-kpi-grid {
+  display: grid;
+  grid-template-columns: repeat(2, 1fr);
+  gap: 6px;
+  margin-bottom: 6px;
+}
+
+.report-kpi {
+  background: var(--surface-muted);
+  border: 1px solid var(--border);
+  border-radius: 9px;
+  padding: 6px 8px;
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 6px;
+  font-size: 0.8rem;
+}
+
 
 /* Responsive QR SVG sizing for wall poster & cards */
 .qr-box svg {
