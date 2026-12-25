@@ -290,8 +290,96 @@ function getEffectiveTakenByTeacherId(dateStr, classId, studentId) {
   return getEffectiveTakenByTeacherIds(dateStr, classId, studentId)[0] || '';
 }
 
+function getLectureDurationRec(dateStr, classId, studentId, teacherId) {
+  const key = `${dateStr}::${classId}`;
+  const rec = state.attendanceDurations?.[key]?.[studentId]?.[teacherId];
+  if (!rec || typeof rec !== 'object') return null;
+  let mins = Number(rec.minutes) || 0;
+  if (mins <= 0 && rec.startTime && rec.endTime) {
+    mins = calcWorkedMinutes(rec.startTime, rec.endTime);
+  }
+  return {
+    minutes: Math.max(0, Math.round(mins)),
+    startTime: rec.startTime || '',
+    endTime: rec.endTime || '',
+    note: rec.note || ''
+  };
+}
+
+function getLectureDurationMinutes(dateStr, classId, studentId, teacherId) {
+  const rec = getLectureDurationRec(dateStr, classId, studentId, teacherId);
+  return rec ? rec.minutes : 0;
+}
+
+function getStudentDailyLectureTotalMinutes(dateStr, classId, studentId) {
+  const ids = getEffectiveTakenByTeacherIds(dateStr, classId, studentId);
+  return ids.reduce((sum, tid) => sum + getLectureDurationMinutes(dateStr, classId, studentId, tid), 0);
+}
+
+function formatLectureTimeRange(rec) {
+  if (!rec) return '';
+  if (rec.startTime && rec.endTime) return `${formatTime12h(rec.startTime)} - ${formatTime12h(rec.endTime)}`;
+  if (rec.startTime) return `من ${formatTime12h(rec.startTime)}`;
+  return '';
+}
+
+function setLectureDurationRec(studentId, teacherId, durationObj, dateStr = selectedAttDate, classId = null, silentToast = false) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cid = classId || s.classId;
+  const key = `${dateStr}::${cid}`;
+  if (!state.attendance) state.attendance = {};
+  if (!state.attendance[key]) state.attendance[key] = {};
+  if (!state.attendanceTimes) state.attendanceTimes = {};
+  if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+  if (!state.attendanceTeachers) state.attendanceTeachers = {};
+  if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
+  if (!state.attendanceDurations) state.attendanceDurations = {};
+  if (!state.attendanceDurations[key]) state.attendanceDurations[key] = {};
+  if (!state.attendanceDurations[key][studentId]) state.attendanceDurations[key][studentId] = {};
+
+  const startTime = String(durationObj?.startTime || '').trim();
+  const endTime = String(durationObj?.endTime || '').trim();
+  const note = String(durationObj?.note || '').trim();
+  let mins = Math.max(0, Math.round(Number(durationObj?.minutes) || 0));
+  if (mins <= 0 && startTime && endTime) {
+    mins = calcWorkedMinutes(startTime, endTime);
+  }
+
+  if (mins <= 0 && !startTime && !endTime && !note) {
+    delete state.attendanceDurations[key][studentId][teacherId];
+  } else {
+    state.attendanceDurations[key][studentId][teacherId] = {
+      minutes: mins,
+      startTime,
+      endTime,
+      note
+    };
+    const curIds = getEffectiveTakenByTeacherIds(dateStr, cid, studentId);
+    if (!curIds.includes(teacherId)) {
+      state.attendanceTeachers[key][studentId] = [...curIds, teacherId];
+    }
+    state.attendance[key][studentId] = 'present';
+    if (!state.attendanceTimes[key][studentId]?.checkIn) {
+      state.attendanceTimes[key][studentId] = { checkIn: startTime || new Date().toTimeString().slice(0, 5), checkOut: endTime || null };
+    }
+  }
+
+  syncTeacherLogsForDate(dateStr, [teacherId]);
+  saveState();
+  if (!silentToast) {
+    const t = state.teachers.find((x) => x.id === teacherId);
+    if (mins > 0) {
+      showToast(`تم تسجيل مدة المحاضرة (${formatMinutesText(mins)}) للطالب ${s.name} مع ${t?.name || 'المدرس'}`, 'success');
+    } else {
+      showToast(`تم مسح مدة المحاضرة للطالب ${s.name}`);
+    }
+  }
+  renderCurrentView();
+}
+
 function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
-  const presentSet = new Set();
+  const presentMap = new Map();
   const prefix = `${dateStr}::`;
   Object.entries(state.attendance || {}).forEach(([key, rec]) => {
     if (!key.startsWith(prefix)) return;
@@ -299,19 +387,91 @@ function getTeacherDailyStudentDetails(teacherId, dateStr = todayISO()) {
     Object.entries(rec || {}).forEach(([sid, status]) => {
       if (status !== 'present') return;
       const effIds = getEffectiveTakenByTeacherIds(dateStr, cid, sid);
-      if (effIds.includes(teacherId)) presentSet.add(sid);
+      if (effIds.includes(teacherId) && !presentMap.has(sid)) {
+        presentMap.set(sid, cid);
+      }
     });
   });
   const students = [];
   const names = [];
-  presentSet.forEach((sid) => {
+  const items = [];
+  let totalLectureMinutes = 0;
+  presentMap.forEach((cid, sid) => {
     const s = state.students.find((x) => x.id === sid);
     if (s) {
+      const durRec = getLectureDurationRec(dateStr, cid, sid, teacherId);
+      const mins = durRec?.minutes || 0;
+      totalLectureMinutes += mins;
       students.push(s);
       names.push(s.name);
+      items.push({
+        studentId: s.id,
+        classId: cid,
+        name: s.name,
+        minutes: mins,
+        startTime: durRec?.startTime || '',
+        endTime: durRec?.endTime || '',
+        note: durRec?.note || ''
+      });
     }
   });
-  return { count: presentSet.size, names, students };
+  return { count: students.length, names, students, items, totalLectureMinutes };
+}
+
+function getTeacherMonthlyLectureMinutes(teacherId, refDate = todayISO()) {
+  const monthPrefix = String(refDate).slice(0, 7);
+  let total = 0;
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    const [dStr, cid] = key.split('::');
+    if (!String(dStr || '').startsWith(monthPrefix)) return;
+    Object.entries(rec || {}).forEach(([sid, status]) => {
+      if (status !== 'present') return;
+      if (getEffectiveTakenByTeacherIds(dStr, cid, sid).includes(teacherId)) {
+        total += getLectureDurationMinutes(dStr, cid, sid, teacherId);
+      }
+    });
+  });
+  return total;
+}
+
+function getStudentAllLectures(studentId) {
+  const monthPrefix = todayISO().slice(0, 7);
+  const sessions = [];
+  let totalMinutes = 0;
+  let monthMinutes = 0;
+  let monthCount = 0;
+
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    if (rec?.[studentId] !== 'present') return;
+    const [dStr, cid] = key.split('::');
+    const cls = state.classes.find((c) => c.id === cid);
+    const teacherIds = getEffectiveTakenByTeacherIds(dStr, cid, studentId);
+    teacherIds.forEach((tid) => {
+      const t = state.teachers.find((x) => x.id === tid);
+      const durRec = getLectureDurationRec(dStr, cid, studentId, tid);
+      const mins = durRec?.minutes || 0;
+      totalMinutes += mins;
+      if (String(dStr || '').startsWith(monthPrefix)) {
+        monthMinutes += mins;
+        monthCount += 1;
+      }
+      sessions.push({
+        date: dStr,
+        classId: cid,
+        className: cls?.name || '',
+        teacherId: tid,
+        teacherName: t?.name || 'مدرس',
+        subject: t?.subject || cls?.subject || '',
+        minutes: mins,
+        startTime: durRec?.startTime || '',
+        endTime: durRec?.endTime || '',
+        note: durRec?.note || ''
+      });
+    });
+  });
+
+  sessions.sort((a, b) => String(b.date).localeCompare(String(a.date)));
+  return { sessions, count: sessions.length, totalMinutes, monthCount, monthMinutes };
 }
 
 function syncTeacherLogsForDate(dateStr, teacherIds = []) {
@@ -322,6 +482,15 @@ function syncTeacherLogsForDate(dateStr, teacherIds = []) {
       const det = getTeacherDailyStudentDetails(l.teacherId, dateStr);
       l.studentsCount = det.count;
       l.studentsNames = det.names;
+      l.studentsDurations = det.items.map((it) => ({
+        studentId: it.studentId,
+        classId: it.classId,
+        name: it.name,
+        minutes: it.minutes,
+        startTime: it.startTime,
+        endTime: it.endTime
+      }));
+      l.totalLectureMinutes = det.totalLectureMinutes;
       const t = state.teachers.find((x) => x.id === l.teacherId);
       if (t && l.checkOut) {
         l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
@@ -330,7 +499,7 @@ function syncTeacherLogsForDate(dateStr, teacherIds = []) {
   });
 }
 
-function saveStudentTakenByList(studentId, teacherIds, dateStr = selectedAttDate, classId = null, silentToast = false) {
+function saveStudentTakenByList(studentId, teacherIds, dateStr = selectedAttDate, classId = null, silentToast = false, durationsByTeacher = null) {
   const s = state.students.find((x) => x.id === studentId);
   if (!s) return;
   const cid = classId || s.classId;
@@ -339,10 +508,35 @@ function saveStudentTakenByList(studentId, teacherIds, dateStr = selectedAttDate
   if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
   if (!state.attendanceTeachers) state.attendanceTeachers = {};
   if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
+  if (!state.attendanceDurations) state.attendanceDurations = {};
+  if (!state.attendanceDurations[key]) state.attendanceDurations[key] = {};
+  if (!state.attendanceDurations[key][studentId]) state.attendanceDurations[key][studentId] = {};
 
   const prevIds = getEffectiveTakenByTeacherIds(dateStr, cid, studentId);
   const cleanIds = Array.from(new Set((teacherIds || []).filter(Boolean)));
   state.attendanceTeachers[key][studentId] = cleanIds;
+
+  if (durationsByTeacher && typeof durationsByTeacher === 'object') {
+    cleanIds.forEach((tid) => {
+      if (Object.prototype.hasOwnProperty.call(durationsByTeacher, tid)) {
+        const dObj = durationsByTeacher[tid];
+        const mins = Math.max(0, Math.round(Number(dObj?.minutes) || 0));
+        const st = String(dObj?.startTime || '').trim();
+        const en = String(dObj?.endTime || '').trim();
+        const nt = String(dObj?.note || '').trim();
+        if (mins > 0 || st || en || nt) {
+          state.attendanceDurations[key][studentId][tid] = { minutes: mins, startTime: st, endTime: en, note: nt };
+        } else {
+          delete state.attendanceDurations[key][studentId][tid];
+        }
+      }
+    });
+  }
+
+  // Clean durations for removed teachers
+  Object.keys(state.attendanceDurations[key][studentId] || {}).forEach((tid) => {
+    if (!cleanIds.includes(tid)) delete state.attendanceDurations[key][studentId][tid];
+  });
 
   if (cleanIds.length > 0) {
     state.attendance[key][studentId] = 'present';
@@ -355,12 +549,14 @@ function saveStudentTakenByList(studentId, teacherIds, dateStr = selectedAttDate
   saveState();
 
   if (!silentToast) {
+    const totMins = getStudentDailyLectureTotalMinutes(dateStr, cid, studentId);
+    const durSuffix = totMins > 0 ? ` • المدة: ${formatMinutesText(totMins)}` : '';
     if (cleanIds.length === 0) {
       showToast(`تم إلغاء تحديد المدرسين للطالب (${s.name})`);
     } else if (cleanIds.length === state.teachers.length && state.teachers.length > 0) {
-      showToast(`تم حفظ (${s.name}) ضمن حساب جميع المدرسين (${cleanIds.length})`, 'success');
+      showToast(`تم حفظ (${s.name}) ضمن حساب جميع المدرسين (${cleanIds.length})${durSuffix}`, 'success');
     } else {
-      showToast(`تم حفظ (${s.name}) ضمن حساب ${cleanIds.length} مدرس`, 'success');
+      showToast(`تم حفظ (${s.name}) ضمن حساب ${cleanIds.length} مدرس${durSuffix}`, 'success');
     }
   }
   renderCurrentView();
@@ -379,69 +575,307 @@ function assignAllTeachersToStudent(studentId, dateStr = selectedAttDate, classI
   saveStudentTakenByList(studentId, allIds, dateStr, classId, false);
 }
 
+function openLectureDurationModal(studentId, teacherId, dateStr = selectedAttDate, classId = null) {
+  const s = state.students.find((x) => x.id === studentId);
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!s || !t) return;
+  const cid = classId || s.classId;
+  const cur = getLectureDurationRec(dateStr, cid, studentId, teacherId) || { minutes: 0, startTime: '', endTime: '', note: '' };
+  const presets = [30, 45, 60, 75, 90, 120, 150, 180, 240];
+
+  openModal(
+    `مدة المحاضرة — ${s.name}`,
+    `
+    <div class="alert-banner" style="background:var(--primary-soft); border-color:#99f6e4; color:var(--primary-text); margin-bottom:10px;">
+      <div style="font-size:0.84rem; font-weight:800;">الأستاذ: ${escapeHTML(t.name)} (${escapeHTML(t.subject || '')})</div>
+      <div style="font-size:0.76rem; margin-top:2px;">التاريخ: <strong>${dateStr}</strong></div>
+    </div>
+    <form id="lecture-dur-form" onsubmit="saveLectureDurationForm(event, '${s.id}', '${t.id}', '${dateStr}', '${cid}')">
+      <div class="form-group">
+        <label class="form-label">اختيار سريع لمدة المحاضرة</label>
+        <div class="dur-preset-grid">
+          ${presets.map((m) => `
+            <button type="button" class="dur-preset-btn ${cur.minutes === m ? 'active' : ''}" data-mins="${m}" onclick="pickLecturePreset(this, ${m})">${formatMinutesText(m)}</button>
+          `).join('')}
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">أو أدخل المدة يدوياً (بالدقائق)</label>
+        <input id="ld-minutes" type="number" min="0" max="600" step="5" name="minutes" class="input" placeholder="مثال: 60 أو 90" value="${cur.minutes > 0 ? cur.minutes : ''}" oninput="syncLecturePresetHighlight()" />
+      </div>
+
+      <div class="form-row">
+        <div class="form-group">
+          <label class="form-label">من الساعة (اختياري)</label>
+          <div style="display:flex; gap:5px;">
+            <input id="ld-start" type="time" name="startTime" class="input" value="${escapeHTML(cur.startTime)}" oninput="recalcLectureFromTimes()" />
+            <button type="button" class="btn btn-sm btn-secondary" style="white-space:nowrap;" onclick="setLectureTimeNow('ld-start')">الآن</button>
+          </div>
+        </div>
+        <div class="form-group">
+          <label class="form-label">إلى الساعة (اختياري)</label>
+          <div style="display:flex; gap:5px;">
+            <input id="ld-end" type="time" name="endTime" class="input" value="${escapeHTML(cur.endTime)}" oninput="recalcLectureFromTimes()" />
+            <button type="button" class="btn btn-sm btn-secondary" style="white-space:nowrap;" onclick="setLectureTimeNow('ld-end')">الآن</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-group">
+        <label class="form-label">ملاحظة المحاضرة (اختياري)</label>
+        <input name="note" class="input" placeholder="مثال: شرح الفصل الثاني / مراجعة امتحان" value="${escapeHTML(cur.note)}" />
+      </div>
+
+      <div style="display:grid; grid-template-columns: 1fr auto; gap:8px; margin-top:10px;">
+        <button type="submit" class="btn btn-primary">حفظ مدة المحاضرة</button>
+        ${cur.minutes > 0 || cur.startTime ? `<button type="button" class="btn btn-danger" onclick="clearLectureDuration('${s.id}', '${t.id}', '${dateStr}', '${cid}')">مسح</button>` : ''}
+      </div>
+    </form>
+    `
+  );
+}
+
+function pickLecturePreset(btn, mins) {
+  const inp = document.getElementById('ld-minutes');
+  if (inp) inp.value = String(mins);
+  syncLecturePresetHighlight();
+}
+
+function syncLecturePresetHighlight() {
+  const val = Number(document.getElementById('ld-minutes')?.value || 0);
+  document.querySelectorAll('#lecture-dur-form .dur-preset-btn').forEach((b) => {
+    b.classList.toggle('active', Number(b.dataset.mins) === val);
+  });
+}
+
+function setLectureTimeNow(inputId) {
+  const el = document.getElementById(inputId);
+  if (!el) return;
+  el.value = new Date().toTimeString().slice(0, 5);
+  recalcLectureFromTimes();
+}
+
+function recalcLectureFromTimes() {
+  const st = document.getElementById('ld-start')?.value || '';
+  const en = document.getElementById('ld-end')?.value || '';
+  if (st && en) {
+    const mins = calcWorkedMinutes(st, en);
+    if (mins > 0) {
+      const inp = document.getElementById('ld-minutes');
+      if (inp) inp.value = String(mins);
+      syncLecturePresetHighlight();
+    }
+  }
+}
+
+function saveLectureDurationForm(e, studentId, teacherId, dateStr, classId) {
+  e.preventDefault();
+  const fd = new FormData(e.target);
+  const minutes = Number(fd.get('minutes')) || 0;
+  const startTime = String(fd.get('startTime') || '').trim();
+  const endTime = String(fd.get('endTime') || '').trim();
+  const note = String(fd.get('note') || '').trim();
+  closeModal();
+  setLectureDurationRec(studentId, teacherId, { minutes, startTime, endTime, note }, dateStr, classId, false);
+}
+
+function clearLectureDuration(studentId, teacherId, dateStr, classId) {
+  closeModal();
+  setLectureDurationRec(studentId, teacherId, { minutes: 0, startTime: '', endTime: '', note: '' }, dateStr, classId, false);
+}
+
+function openStudentLecturesHistoryModal(studentId) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s) return;
+  const cls = state.classes.find((c) => c.id === s.classId);
+  const info = getStudentAllLectures(studentId);
+
+  const listHtml = info.sessions.length === 0
+    ? '<div class="empty-state">لا توجد محاضرات مسجلة لهذا الطالب بعد.</div>'
+    : info.sessions.map((ses) => {
+        const rangeTxt = formatLectureTimeRange(ses);
+        const durBadge = ses.minutes > 0
+          ? `<span class="badge badge-teal">⏱ ${formatMinutesText(ses.minutes)}</span>`
+          : `<span class="badge badge-muted">بدون مدة</span>`;
+        return `
+          <div class="att-row" style="margin-bottom:6px; align-items:flex-start;">
+            <div style="min-width:0; flex:1;">
+              <div class="item-title" style="font-size:0.86rem;">${escapeHTML(ses.teacherName)} <span class="item-meta" style="display:inline;">(${escapeHTML(ses.subject)})</span></div>
+              <div class="item-meta">📅 ${ses.date}${rangeTxt ? ` • 🕒 ${rangeTxt}` : ''}${ses.note ? ` • ${escapeHTML(ses.note)}` : ''}</div>
+            </div>
+            <div style="display:flex; flex-direction:column; align-items:flex-end; gap:4px; flex-shrink:0;">
+              ${durBadge}
+              <button type="button" class="taken-by-mini-btn" onclick="openLectureDurationModal('${s.id}', '${ses.teacherId}', '${ses.date}', '${ses.classId}')">تعديل المدة</button>
+            </div>
+          </div>
+        `;
+      }).join('');
+
+  openModal(
+    `سجل محاضرات الطالب: ${s.name}`,
+    `
+    <div class="item-stats" style="margin-bottom:10px;">
+      <div>
+        <div class="mini-stat-label">محاضرات الشهر</div>
+        <div class="mini-stat-val">${info.monthCount} (${formatMinutesText(info.monthMinutes)})</div>
+      </div>
+      <div>
+        <div class="mini-stat-label">إجمالي المحاضرات</div>
+        <div class="mini-stat-val">${info.count}</div>
+      </div>
+      <div>
+        <div class="mini-stat-label">مجموع الأوقات</div>
+        <div class="mini-stat-val" style="color:var(--primary)">${formatMinutesText(info.totalMinutes)}</div>
+      </div>
+    </div>
+    <div style="display:flex; gap:8px; margin-bottom:10px;">
+      <button type="button" class="btn btn-sm btn-primary" style="flex:1;" onclick="openStudentTeachersPickerModal('${s.id}', '${todayISO()}', '${s.classId}')">+ تسجيل محاضرة اليوم ومدتها</button>
+      ${s.guardianPhone ? `<button type="button" class="btn btn-sm btn-whatsapp" onclick="sendStudentLecturesWhatsApp('${s.id}')">تقرير واتساب</button>` : ''}
+    </div>
+    <div class="item-meta" style="margin-bottom:6px;">الصف: <strong>${escapeHTML(cls?.name || '')}</strong></div>
+    ${listHtml}
+    `
+  );
+}
+
+function sendStudentLecturesWhatsApp(studentId) {
+  const s = state.students.find((x) => x.id === studentId);
+  if (!s || !s.guardianPhone) {
+    showToast('رقم ولي الأمر غير مسجل', 'error');
+    return;
+  }
+  const info = getStudentAllLectures(studentId);
+  const recent = info.sessions.slice(0, 10).map((ses, i) => {
+    const dur = ses.minutes > 0 ? formatMinutesText(ses.minutes) : 'غير محددة';
+    const rng = formatLectureTimeRange(ses);
+    return `${i + 1}. ${ses.date} | ${ses.teacherName} (${ses.subject}) — المدة: ${dur}${rng ? ` (${rng})` : ''}`;
+  });
+  const msg = `السلام عليكم ولي أمر الطالب (${s.name}) المحترم.\nتقرير أوقات المحاضرات من ${state.settings.instituteName}:\n- محاضرات هذا الشهر: ${info.monthCount} محاضرة (${formatMinutesText(info.monthMinutes)})\n- إجمالي المحاضرات المسجلة: ${info.count} (${formatMinutesText(info.totalMinutes)})\n${recent.length ? '\nآخر المحاضرات:\n' + recent.join('\n') : ''}\nمع التحية.`;
+  openWhatsApp(s.guardianPhone, msg);
+}
+
 function openStudentTeachersPickerModal(studentId, dateStr = selectedAttDate, classId = null) {
   const s = state.students.find((x) => x.id === studentId);
   if (!s) return;
   const cid = classId || s.classId;
   const selectedSet = new Set(getEffectiveTakenByTeacherIds(dateStr, cid, studentId));
+  const presetOpts = [0, 30, 45, 60, 75, 90, 120, 150, 180];
 
   const rows = state.teachers.length === 0
     ? '<div class="empty-state">لا يوجد مدرسون مسجلون بعد.</div>'
-    : state.teachers.map((t) => `
-        <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
-          <div style="display:flex; align-items:center; gap:10px;">
-            <input type="checkbox" name="teacherIds" value="${t.id}" ${selectedSet.has(t.id) ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
-            ${getAvatarHtml(t.photo, t.name)}
-            <div>
-              <div class="item-title" style="font-size:0.88rem;">${escapeHTML(t.name)}</div>
-              <div class="item-meta">${escapeHTML(t.subject)}</div>
+    : state.teachers.map((t) => {
+        const curRec = getLectureDurationRec(dateStr, cid, studentId, t.id);
+        const curMins = curRec?.minutes || 0;
+        const isPreset = presetOpts.includes(curMins);
+        return `
+          <div class="att-row" style="margin-bottom:8px; flex-direction:column; align-items:stretch; gap:8px;">
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer;">
+              <div style="display:flex; align-items:center; gap:10px;">
+                <input type="checkbox" id="mtp-chk-${t.id}" name="teacherIds" value="${t.id}" ${selectedSet.has(t.id) ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
+                ${getAvatarHtml(t.photo, t.name)}
+                <div>
+                  <div class="item-title" style="font-size:0.88rem;">${escapeHTML(t.name)}</div>
+                  <div class="item-meta">${escapeHTML(t.subject)}</div>
+                </div>
+              </div>
+              <span class="badge ${selectedSet.has(t.id) ? 'badge-success' : 'badge-muted'}">${curMins > 0 ? '⏱ ' + formatMinutesText(curMins) : (selectedSet.has(t.id) ? 'محدد' : 'اختيار')}</span>
+            </label>
+            <div class="inline-dur-row">
+              <span class="inline-dur-lbl">⏱ مدة المحاضرة:</span>
+              <select class="select inline-dur-select" onchange="onInlineDurSelectChange(this, 'mtp-min-${t.id}', 'mtp-chk-${t.id}')">
+                <option value="0" ${curMins === 0 ? 'selected' : ''}>بدون تحديد</option>
+                <option value="30" ${curMins === 30 ? 'selected' : ''}>30 دقيقة</option>
+                <option value="45" ${curMins === 45 ? 'selected' : ''}>45 دقيقة</option>
+                <option value="60" ${curMins === 60 ? 'selected' : ''}>1 ساعة (60 د)</option>
+                <option value="75" ${curMins === 75 ? 'selected' : ''}>ساعة وربع (75 د)</option>
+                <option value="90" ${curMins === 90 ? 'selected' : ''}>ساعة ونصف (90 د)</option>
+                <option value="120" ${curMins === 120 ? 'selected' : ''}>ساعتان (120 د)</option>
+                <option value="150" ${curMins === 150 ? 'selected' : ''}>ساعتان ونصف (150 د)</option>
+                <option value="180" ${curMins === 180 ? 'selected' : ''}>3 ساعات (180 د)</option>
+                ${!isPreset && curMins > 0 ? `<option value="${curMins}" selected>مخصص (${curMins} د)</option>` : ''}
+              </select>
+              <input id="mtp-min-${t.id}" name="dur_${t.id}" type="number" min="0" max="600" step="5" class="input inline-dur-input" placeholder="دقيقة" value="${curMins > 0 ? curMins : ''}" oninput="if(Number(this.value)>0){ const c=document.getElementById('mtp-chk-${t.id}'); if(c) c.checked=true; }" />
+              <input type="hidden" name="start_${t.id}" value="${escapeHTML(curRec?.startTime || '')}" />
+              <input type="hidden" name="end_${t.id}" value="${escapeHTML(curRec?.endTime || '')}" />
+              <input type="hidden" name="note_${t.id}" value="${escapeHTML(curRec?.note || '')}" />
             </div>
           </div>
-          <span class="badge ${selectedSet.has(t.id) ? 'badge-success' : 'badge-muted'}">${selectedSet.has(t.id) ? 'محدد' : 'اختيار'}</span>
-        </label>
-      `).join('');
+        `;
+      }).join('');
 
   openModal(
-    `المدرسون الذين أخذوا: ${s.name}`,
+    `المدرسون ومدة المحاضرة: ${s.name}`,
     `
-    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • يمكنك اختيار أكثر من مدرس أو تحديد الكل بلا حدود</div>
+    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • حدد المدرسين وسجل مدة المحاضرة لكل مدرس (بالدقائق أو الساعات)</div>
     <div style="display:flex; gap:8px; margin-bottom:10px;">
       <button type="button" class="btn btn-sm btn-primary" style="flex:1;" onclick="document.querySelectorAll('#multi-teacher-form input[name=teacherIds]').forEach(c=>c.checked=true)">تحديد كل المدرسين</button>
       <button type="button" class="btn btn-sm btn-secondary" style="flex:1;" onclick="document.querySelectorAll('#multi-teacher-form input[name=teacherIds]').forEach(c=>c.checked=false)">إلغاء الكل</button>
     </div>
     <form id="multi-teacher-form" onsubmit="saveStudentTeachersPickerForm(event, '${s.id}', '${dateStr}', '${cid}')">
       ${rows}
-      ${state.teachers.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ المدرسين المحددين</button>' : ''}
+      ${state.teachers.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ المدرسين ومدد المحاضرات</button>' : ''}
     </form>
     `
   );
 }
 
+function onInlineDurSelectChange(selectEl, numInputId, checkboxId) {
+  const v = Number(selectEl.value || 0);
+  const inp = document.getElementById(numInputId);
+  if (inp) inp.value = v > 0 ? String(v) : '';
+  if (v > 0 && checkboxId) {
+    const chk = document.getElementById(checkboxId);
+    if (chk) chk.checked = true;
+  }
+}
+
 function saveStudentTeachersPickerForm(e, studentId, dateStr, classId) {
   e.preventDefault();
+  const fd = new FormData(e.target);
   const checked = Array.from(e.target.querySelectorAll('input[name="teacherIds"]:checked')).map((c) => c.value);
+  const durationsByTeacher = {};
+  checked.forEach((tid) => {
+    durationsByTeacher[tid] = {
+      minutes: Number(fd.get(`dur_${tid}`)) || 0,
+      startTime: String(fd.get(`start_${tid}`) || '').trim(),
+      endTime: String(fd.get(`end_${tid}`) || '').trim(),
+      note: String(fd.get(`note_${tid}`) || '').trim()
+    };
+  });
   closeModal();
-  saveStudentTakenByList(studentId, checked, dateStr, classId, false);
+  saveStudentTakenByList(studentId, checked, dateStr, classId, false, durationsByTeacher);
 }
 
 function renderTakenByMultiHtml(studentId, dateStr, classId, titleLabel = 'من أخذ الطالب:') {
   const ids = getEffectiveTakenByTeacherIds(dateStr, classId, studentId);
+  const totalMins = getStudentDailyLectureTotalMinutes(dateStr, classId, studentId);
   const chips = ids.length > 0
     ? ids.map((tid) => {
         const t = state.teachers.find((x) => x.id === tid);
         if (!t) return '';
-        return `<span class="taken-by-chip">${escapeHTML(t.name)} <button type="button" class="taken-by-chip-x" title="إزالة" onclick="removeTeacherFromStudent('${studentId}', '${tid}', '${dateStr}', '${classId}')">×</button></span>`;
+        const durRec = getLectureDurationRec(dateStr, classId, studentId, tid);
+        const mins = durRec?.minutes || 0;
+        const rangeTxt = formatLectureTimeRange(durRec);
+        const durBtnLabel = mins > 0 ? `⏱ ${formatMinutesText(mins)}${rangeTxt ? ` (${rangeTxt})` : ''}` : '+ المدة';
+        return `<span class="taken-by-chip">${escapeHTML(t.name)} <button type="button" class="dur-chip-btn ${mins > 0 ? 'has-val' : ''}" title="تعديل مدة المحاضرة" onclick="openLectureDurationModal('${studentId}', '${tid}', '${dateStr}', '${classId}')">${durBtnLabel}</button> <button type="button" class="taken-by-chip-x" title="إزالة" onclick="removeTeacherFromStudent('${studentId}', '${tid}', '${dateStr}', '${classId}')">×</button></span>`;
       }).join('')
     : `<span class="taken-by-empty">لم يُحدَّد مدرس بعد</span>`;
   const allBtn = state.teachers.length > 0
     ? `<button type="button" class="taken-by-mini-btn all" onclick="assignAllTeachersToStudent('${studentId}', '${dateStr}', '${classId}')">الكل (${state.teachers.length})</button>`
     : '';
+  const totalPill = totalMins > 0
+    ? `<span class="dur-total-pill">⏱ المجموع: ${formatMinutesText(totalMins)}</span>`
+    : '';
   return `
     <div class="taken-by-multi">
       <div class="taken-by-multi-head">
-        <span class="taken-by-label">${titleLabel} (${ids.length})</span>
+        <div style="display:flex; align-items:center; gap:6px; flex-wrap:wrap;">
+          <span class="taken-by-label">${titleLabel} (${ids.length})</span>
+          ${totalPill}
+        </div>
         <div style="display:flex; gap:5px;">
-          <button type="button" class="taken-by-mini-btn" onclick="openStudentTeachersPickerModal('${studentId}', '${dateStr}', '${classId}')">+ اختيار المدرسين</button>
+          <button type="button" class="taken-by-mini-btn" onclick="openStudentTeachersPickerModal('${studentId}', '${dateStr}', '${classId}')">+ المدرسين والمدة</button>
           ${allBtn}
         </div>
       </div>
@@ -452,11 +886,32 @@ function renderTakenByMultiHtml(studentId, dateStr, classId, titleLabel = 'من 
 
 function getEffectiveTeacherDailyStudents(teacherId, dateStr = todayISO(), log = null) {
   const live = getTeacherDailyStudentDetails(teacherId, dateStr);
+  const savedDurs = Array.isArray(log?.studentsDurations) ? log.studentsDurations : [];
   const savedNames = Array.isArray(log?.studentsNames) ? log.studentsNames : [];
   const savedCount = log?.studentsCount !== undefined ? Number(log.studentsCount) : null;
   if (live.count > 0) return live;
-  if (savedNames.length > 0) return { count: Math.max(savedNames.length, savedCount || 0), names: savedNames, students: [] };
-  if (savedCount !== null && savedCount > 0) return { count: savedCount, names: [], students: [] };
+  if (savedDurs.length > 0) {
+    const tot = savedDurs.reduce((acc, x) => acc + (Number(x.minutes) || 0), 0);
+    return {
+      count: Math.max(savedDurs.length, savedCount || 0),
+      names: savedDurs.map((x) => x.name),
+      students: [],
+      items: savedDurs,
+      totalLectureMinutes: log?.totalLectureMinutes || tot
+    };
+  }
+  if (savedNames.length > 0) {
+    return {
+      count: Math.max(savedNames.length, savedCount || 0),
+      names: savedNames,
+      students: [],
+      items: savedNames.map((n) => ({ name: n, minutes: 0 })),
+      totalLectureMinutes: Number(log?.totalLectureMinutes) || 0
+    };
+  }
+  if (savedCount !== null && savedCount > 0) {
+    return { count: savedCount, names: [], students: [], items: [], totalLectureMinutes: Number(log?.totalLectureMinutes) || 0 };
+  }
   return live;
 }
 
@@ -465,14 +920,26 @@ function getTeacherDailyStudents(teacherId, dateStr = todayISO()) {
 }
 
 function renderDailyStudentsBoxHtml(teacherId, dateStr, info, logId = '') {
-  const chips = info.names.length > 0
-    ? `<div class="student-name-chips">${info.names.map((n, i) => `<span class="student-name-chip">${i + 1}. ${escapeHTML(n)}</span>`).join('')}</div>`
+  const items = Array.isArray(info.items) && info.items.length > 0
+    ? info.items
+    : (info.names || []).map((n) => ({ name: n, minutes: 0 }));
+  const totalMins = Number(info.totalLectureMinutes) || items.reduce((a, x) => a + (Number(x.minutes) || 0), 0);
+  const chips = items.length > 0
+    ? `<div class="student-name-chips">${items.map((it, i) => {
+        const mins = Number(it.minutes) || 0;
+        const durTag = mins > 0 ? ` • ⏱ ${formatMinutesText(mins)}` : ' • + المدة';
+        if (it.studentId) {
+          return `<button type="button" class="student-name-chip clickable" onclick="openLectureDurationModal('${it.studentId}', '${teacherId}', '${dateStr}', '${it.classId || ''}')" title="اضغط لتحديد مدة المحاضرة">${i + 1}. ${escapeHTML(it.name)}<span class="chip-dur-tag ${mins > 0 ? 'has-val' : ''}">${durTag}</span></button>`;
+        }
+        return `<span class="student-name-chip">${i + 1}. ${escapeHTML(it.name)}${mins > 0 ? ` • ⏱ ${formatMinutesText(mins)}` : ''}</span>`;
+      }).join('')}</div>`
     : `<div class="item-meta">لم يُسجَّل حضور طلاب لهذا اليوم بعد</div>`;
+  const totalTxt = totalMins > 0 ? ` • ⏱ ${formatMinutesText(totalMins)}` : '';
   return `
     <div class="daily-students-box">
       <div class="daily-students-title">
-        <span>الطلاب المأخوذون يومياً (${info.count} طالب)</span>
-        <button class="btn btn-sm btn-secondary" style="padding:3px 8px; font-size:0.7rem;" onclick="openTeacherDailyStudentsModal('${teacherId}', '${dateStr}', '${logId}')">${info.count > 0 ? 'عرض / تعديل الأسماء' : '+ تحديد الطلاب'}</button>
+        <span>الطلاب المأخوذون يومياً (${info.count} طالب${totalTxt})</span>
+        <button class="btn btn-sm btn-secondary" style="padding:3px 8px; font-size:0.7rem;" onclick="openTeacherDailyStudentsModal('${teacherId}', '${dateStr}', '${logId}')">${info.count > 0 ? 'تعديل الأسماء والمدة' : '+ تحديد الطلاب والمدة'}</button>
       </div>
       ${chips}
     </div>
@@ -483,6 +950,7 @@ function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = 
   const t = state.teachers.find((x) => x.id === teacherId);
   if (!t) return;
   const teacherStudents = state.students;
+  const presetOpts = [0, 30, 45, 60, 75, 90, 120, 150, 180];
 
   const checkboxes = teacherStudents.length === 0
     ? '<div class="empty-state">لا يوجد طلاب مسجلون بعد.</div>'
@@ -491,27 +959,51 @@ function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = 
         const rec = state.attendance?.[`${dateStr}::${s.classId}`] || {};
         const effTeachers = getEffectiveTakenByTeacherIds(dateStr, s.classId, s.id);
         const checked = rec[s.id] === 'present' && effTeachers.includes(teacherId);
+        const curRec = getLectureDurationRec(dateStr, s.classId, s.id, teacherId);
+        const curMins = curRec?.minutes || 0;
+        const isPreset = presetOpts.includes(curMins);
         return `
-          <label class="att-row" style="cursor:pointer; margin-bottom:6px;">
-            <div style="display:flex; align-items:center; gap:10px;">
-              <input type="checkbox" name="stuIds" value="${s.id}" data-class="${s.classId}" ${checked ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
-              <div>
-                <div class="item-title" style="font-size:0.88rem;">${escapeHTML(s.name)}</div>
-                <div class="item-meta">${escapeHTML(cls?.name || '')}</div>
+          <div class="att-row" style="margin-bottom:8px; flex-direction:column; align-items:stretch; gap:8px;">
+            <label style="display:flex; align-items:center; justify-content:space-between; gap:10px; cursor:pointer;">
+              <div style="display:flex; align-items:center; gap:10px;">
+                <input type="checkbox" id="tds-chk-${s.id}" name="stuIds" value="${s.id}" data-class="${s.classId}" ${checked ? 'checked' : ''} style="width:18px; height:18px; accent-color:var(--primary);" />
+                <div>
+                  <div class="item-title" style="font-size:0.88rem;">${escapeHTML(s.name)}</div>
+                  <div class="item-meta">${escapeHTML(cls?.name || '')}</div>
+                </div>
               </div>
+              <span class="badge ${checked ? 'badge-success' : 'badge-muted'}">${curMins > 0 ? '⏱ ' + formatMinutesText(curMins) : (checked ? 'حاضر' : 'غير حاضر')}</span>
+            </label>
+            <div class="inline-dur-row">
+              <span class="inline-dur-lbl">⏱ مدة المحاضرة:</span>
+              <select class="select inline-dur-select" onchange="onInlineDurSelectChange(this, 'tds-min-${s.id}', 'tds-chk-${s.id}')">
+                <option value="0" ${curMins === 0 ? 'selected' : ''}>بدون تحديد</option>
+                <option value="30" ${curMins === 30 ? 'selected' : ''}>30 دقيقة</option>
+                <option value="45" ${curMins === 45 ? 'selected' : ''}>45 دقيقة</option>
+                <option value="60" ${curMins === 60 ? 'selected' : ''}>1 ساعة (60 د)</option>
+                <option value="75" ${curMins === 75 ? 'selected' : ''}>ساعة وربع (75 د)</option>
+                <option value="90" ${curMins === 90 ? 'selected' : ''}>ساعة ونصف (90 د)</option>
+                <option value="120" ${curMins === 120 ? 'selected' : ''}>ساعتان (120 د)</option>
+                <option value="150" ${curMins === 150 ? 'selected' : ''}>ساعتان ونصف (150 د)</option>
+                <option value="180" ${curMins === 180 ? 'selected' : ''}>3 ساعات (180 د)</option>
+                ${!isPreset && curMins > 0 ? `<option value="${curMins}" selected>مخصص (${curMins} د)</option>` : ''}
+              </select>
+              <input id="tds-min-${s.id}" name="dur_${s.id}" type="number" min="0" max="600" step="5" class="input inline-dur-input" placeholder="دقيقة" value="${curMins > 0 ? curMins : ''}" oninput="if(Number(this.value)>0){ const c=document.getElementById('tds-chk-${s.id}'); if(c) c.checked=true; }" />
+              <input type="hidden" name="start_${s.id}" value="${escapeHTML(curRec?.startTime || '')}" />
+              <input type="hidden" name="end_${s.id}" value="${escapeHTML(curRec?.endTime || '')}" />
+              <input type="hidden" name="note_${s.id}" value="${escapeHTML(curRec?.note || '')}" />
             </div>
-            <span class="badge ${checked ? 'badge-success' : 'badge-muted'}">${checked ? 'حاضر' : 'غير حاضر'}</span>
-          </label>
+          </div>
         `;
       }).join('');
 
   openModal(
-    `الطلاب المأخوذون — ${t.name}`,
+    `الطلاب المأخوذون ومدد المحاضرات — ${t.name}`,
     `
-    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • حدد الطلاب الذين أخذهم الأستاذ اليوم لحفظ العدد والأسماء في السجل والتقرير</div>
+    <div class="item-meta" style="margin-bottom:8px;">التاريخ: <strong>${dateStr}</strong> • حدد الطلاب الذين أخذهم الأستاذ وسجّل مدة المحاضرة لكل طالب</div>
     <form onsubmit="saveTeacherDailyStudentsForm(event, '${teacherId}', '${dateStr}', '${logId}')">
       ${checkboxes}
-      ${teacherStudents.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ عدد وأسماء الطلاب</button>' : ''}
+      ${teacherStudents.length > 0 ? '<button type="submit" class="btn btn-primary btn-block" style="margin-top:10px;">حفظ الطلاب ومدد المحاضرات</button>' : ''}
     </form>
     `
   );
@@ -519,9 +1011,12 @@ function openTeacherDailyStudentsModal(teacherId, dateStr = todayISO(), logId = 
 
 function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
   e.preventDefault();
+  const fd = new FormData(e.target);
   const checkedBoxes = Array.from(e.target.querySelectorAll('input[name="stuIds"]'));
   const presentNames = [];
+  const presentDurations = [];
   let presentCount = 0;
+  let totalLectureMinutes = 0;
 
   checkedBoxes.forEach((cb) => {
     const sid = cb.value;
@@ -530,16 +1025,33 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
     if (!state.attendance[key]) state.attendance[key] = {};
     if (!state.attendanceTeachers) state.attendanceTeachers = {};
     if (!state.attendanceTeachers[key]) state.attendanceTeachers[key] = {};
+    if (!state.attendanceDurations) state.attendanceDurations = {};
+    if (!state.attendanceDurations[key]) state.attendanceDurations[key] = {};
+    if (!state.attendanceDurations[key][sid]) state.attendanceDurations[key][sid] = {};
     const curList = getEffectiveTakenByTeacherIds(dateStr, cid, sid);
     if (cb.checked) {
       state.attendance[key][sid] = 'present';
       state.attendanceTeachers[key][sid] = Array.from(new Set([...curList, teacherId]));
+      const mins = Math.max(0, Math.round(Number(fd.get(`dur_${sid}`)) || 0));
+      const startTime = String(fd.get(`start_${sid}`) || '').trim();
+      const endTime = String(fd.get(`end_${sid}`) || '').trim();
+      const note = String(fd.get(`note_${sid}`) || '').trim();
+      if (mins > 0 || startTime || endTime || note) {
+        state.attendanceDurations[key][sid][teacherId] = { minutes: mins, startTime, endTime, note };
+      } else {
+        delete state.attendanceDurations[key][sid][teacherId];
+      }
       const s = state.students.find((x) => x.id === sid);
-      if (s) presentNames.push(s.name);
+      if (s) {
+        presentNames.push(s.name);
+        presentDurations.push({ studentId: sid, classId: cid, name: s.name, minutes: mins, startTime, endTime });
+      }
+      totalLectureMinutes += mins;
       presentCount += 1;
     } else if (curList.includes(teacherId)) {
       const nextList = curList.filter((id) => id !== teacherId);
       state.attendanceTeachers[key][sid] = nextList;
+      delete state.attendanceDurations[key][sid][teacherId];
       if (nextList.length === 0 && state.attendance[key][sid] === 'present') {
         state.attendance[key][sid] = 'absent';
       }
@@ -551,6 +1063,8 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
     if ((logId && l.id === logId) || (l.teacherId === teacherId && l.date === dateStr)) {
       l.studentsCount = presentCount;
       l.studentsNames = presentNames;
+      l.studentsDurations = presentDurations;
+      l.totalLectureMinutes = totalLectureMinutes;
       const t = state.teachers.find((x) => x.id === teacherId);
       if (t && l.checkOut) {
         l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
@@ -560,7 +1074,8 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
 
   saveState();
   closeModal();
-  showToast(`تم حفظ ${presentCount} طالب وأسمائهم بنجاح`, 'success');
+  const durMsg = totalLectureMinutes > 0 ? ` • إجمالي المدة: ${formatMinutesText(totalLectureMinutes)}` : '';
+  showToast(`تم حفظ ${presentCount} طالب${durMsg} بنجاح`, 'success');
   renderCurrentView();
 }
 
@@ -764,6 +1279,7 @@ function getDefaultState() {
       [`${today}::c1`]: { s1: 'present', s2: 'present' }
     },
     attendanceTeachers: {},
+    attendanceDurations: {},
     attendanceTimes: {
       [`${today}::c1`]: { s1: { checkIn: '15:05', checkOut: null }, s2: { checkIn: '15:00', checkOut: null } }
     },
@@ -834,7 +1350,8 @@ function loadState() {
       manualPayments: parsed.manualPayments || [],
       notifications: parsed.notifications || [],
       attendanceTimes: parsed.attendanceTimes || {},
-      attendanceTeachers: parsed.attendanceTeachers || {}
+      attendanceTeachers: parsed.attendanceTeachers || {},
+      attendanceDurations: parsed.attendanceDurations || {}
     };
   } catch {
     return getDefaultState();
@@ -963,11 +1480,15 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
   const paidOut = (state.teacherPayouts || [])
     .filter((p) => p.teacherId === teacher.id)
     .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
+  const dailyLectureMinutes = getTeacherDailyStudentDetails(teacher.id, refDate).totalLectureMinutes;
+  const monthlyLectureMinutes = getTeacherMonthlyLectureMinutes(teacher.id, refDate);
 
   return {
     classCount: teacherClasses.length,
     studentCount: teacherStudents.length,
     dailyStudentCount,
+    dailyLectureMinutes,
+    monthlyLectureMinutes,
     monthlyPresentStudentVisits: effectiveMonthlyVisits,
     workedMinutesToday,
     workedMinutesMonth,
@@ -1460,6 +1981,7 @@ function renderStudentsList() {
                   })()}
                   <div class="item-actions">
                     <button class="btn btn-sm btn-primary" onclick="openPaymentModal('${s.id}')">وصل قبض</button>
+                    <button class="btn btn-sm btn-amber" onclick="openStudentLecturesHistoryModal('${s.id}')">⏱ المحاضرات</button>
                     <button class="btn btn-sm btn-secondary" onclick="openStudentRegistrationForm('${s.id}')">الاستمارة</button>
                     <button class="btn btn-sm btn-secondary" onclick="openStudentQrCard('${s.id}')">باركود</button>
                     <button class="btn btn-sm btn-whatsapp" onclick="sendFeeWhatsApp('${s.id}')">واتساب</button>
@@ -2058,10 +2580,22 @@ function sendStudentTimeWhatsApp(studentId, dateStr = selectedAttDate, classId =
     return;
   }
   const dur = rec.checkIn && rec.checkOut ? calcDurationText(rec.checkIn, rec.checkOut) : 'متواجد بالمعهد';
+  const teacherIds = getEffectiveTakenByTeacherIds(dateStr, classId, studentId);
+  const lecParts = teacherIds.map((tid) => {
+    const t = state.teachers.find((x) => x.id === tid);
+    if (!t) return '';
+    const dRec = getLectureDurationRec(dateStr, classId, studentId, tid);
+    const dTxt = dRec?.minutes > 0 ? ` (${formatMinutesText(dRec.minutes)})` : '';
+    return `${t.name}${dTxt}`;
+  }).filter(Boolean);
+  const totalLecMins = getStudentDailyLectureTotalMinutes(dateStr, classId, studentId);
+  const lecBlock = lecParts.length
+    ? `\n- المحاضرات والمدة: ${lecParts.join('، ')}${totalLecMins > 0 ? `\n- إجمالي وقت المحاضرات: ${formatMinutesText(totalLecMins)}` : ''}`
+    : '';
   const greeting = toAdmin
     ? `تنبيه دوام طالب لإدارة ${state.settings.instituteName}:`
     : `السلام عليكم ولي أمر الطالب (${s.name}) المحترم.\nتنبيه دوام من ${state.settings.instituteName}:`;
-  const msg = `${greeting}\n- الطالب: ${s.name}\n- الصف: ${cls?.name || ''}\n- التاريخ: ${dateStr}\n- وقت الدخول: ${formatTime12h(rec.checkIn)}\n- وقت الخروج: ${formatTime12h(rec.checkOut)}\n- مدة التواجد: ${dur}\nمع التحية.`;
+  const msg = `${greeting}\n- الطالب: ${s.name}\n- الصف: ${cls?.name || ''}\n- التاريخ: ${dateStr}\n- وقت الدخول: ${formatTime12h(rec.checkIn)}\n- وقت الخروج: ${formatTime12h(rec.checkOut)}\n- مدة التواجد: ${dur}${lecBlock}\nمع التحية.`;
   openWhatsApp(targetPhone, msg);
 }
 
@@ -2080,7 +2614,9 @@ function sendAdminDailyAttendanceAlert() {
     const st = dayRec[s.id];
     const tRec = getStudentAttTime(selectedAttDate, selectedAttClassId, s.id);
     const stTxt = st === 'present' ? 'حاضر' : st === 'absent' ? 'غائب' : st === 'excused' ? 'مجاز' : 'غير مسجل';
-    const tm = st === 'present' ? ` | دخول: ${formatTime12h(tRec.checkIn)} • خروج: ${formatTime12h(tRec.checkOut)}` : '';
+    const totMins = getStudentDailyLectureTotalMinutes(selectedAttDate, selectedAttClassId, s.id);
+    const lecTxt = st === 'present' && totMins > 0 ? ` • مدة المحاضرة: ${formatMinutesText(totMins)}` : '';
+    const tm = st === 'present' ? ` | دخول: ${formatTime12h(tRec.checkIn)} • خروج: ${formatTime12h(tRec.checkOut)}${lecTxt}` : '';
     return `${i + 1}. ${s.name}: ${stTxt}${tm}`;
   });
   const msg = `تقرير دوام الطلاب اليومي - ${state.settings.instituteName}\nالصف: ${cls?.name || ''}\nالتاريخ: ${selectedAttDate}\n\n${lines.join('\n')}`;
@@ -2150,6 +2686,7 @@ function renderAttendanceDaily() {
                     <span class="time-chip out">خروج: ${formatTime12h(tRec.checkOut)}</span>
                     <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkIn')">دخول الآن</button>
                     <button class="btn btn-sm btn-amber" style="padding:4px 8px; font-size:0.72rem;" onclick="setStudentAttTime('${s.id}', 'checkOut')">خروج الآن</button>
+                    <button class="btn btn-sm btn-secondary" style="padding:4px 8px; font-size:0.72rem;" onclick="openStudentLecturesHistoryModal('${s.id}')">⏱ السجل</button>
                     <button class="btn btn-sm btn-whatsapp" style="padding:4px 8px; font-size:0.72rem;" onclick="sendStudentTimeWhatsApp('${s.id}')">واتساب الوقت</button>
                   </div>
                 </div>
@@ -2392,8 +2929,12 @@ function sendTeacherDailyWhatsApp(logId) {
   const m = calcShiftMetrics(log.checkIn, log.checkOut);
   const stuInfo = getEffectiveTeacherDailyStudents(t.id, log.date, log);
   const studentsCount = stuInfo.count;
-  const namesBlock = stuInfo.names.length > 0
-    ? `\n- أسماء الطلاب:\n${stuInfo.names.map((n, i) => `  ${i + 1}. ${n}`).join('\n')}`
+  const items = Array.isArray(stuInfo.items) && stuInfo.items.length > 0
+    ? stuInfo.items
+    : (stuInfo.names || []).map((n) => ({ name: n, minutes: 0 }));
+  const totalLecMins = Number(stuInfo.totalLectureMinutes) || items.reduce((acc, x) => acc + (Number(x.minutes) || 0), 0);
+  const namesBlock = items.length > 0
+    ? `\n- الطلاب ومدد المحاضرات:\n${items.map((it, i) => `  ${i + 1}. ${it.name}${Number(it.minutes) > 0 ? ` (${formatMinutesText(it.minutes)})` : ''}`).join('\n')}${totalLecMins > 0 ? `\n- إجمالي مدة محاضرات الطلاب: ${formatMinutesText(totalLecMins)}` : ''}`
     : `\n- أسماء الطلاب: لم تُسجَّل بعد`;
   const st = calculateTeacherStats(t, log.date);
   const dailyPay = log.dailyEarning !== undefined ? log.dailyEarning : st.dailyEstimatedPay;
@@ -2429,11 +2970,51 @@ function renderStaffView() {
   else renderTeachersList();
 }
 
+function renderWallQrSyncStatusBanner() {
+  const cfg = typeof getCloudConfig === 'function' ? getCloudConfig() : { enabled: false };
+  const cStatus = typeof cloudStatus !== 'undefined' ? cloudStatus : 'off';
+  const chkErr = typeof cloudCheckinsError !== 'undefined' ? cloudCheckinsError : '';
+
+  if (!cfg.enabled || !cfg.projectId || !cfg.apiKey) {
+    return `
+      <div class="alert-banner" style="background:#fffbeb; border-color:#fcd34d; color:#92400e; margin-bottom:10px;">
+        <div class="alert-banner-top" style="margin-bottom:4px;">
+          <strong style="font-size:0.8rem;">⚠️ حضور باركود الحائط يعمل حالياً محلياً فقط</strong>
+          <button type="button" class="btn btn-sm btn-primary" style="padding:3px 9px; font-size:0.72rem;" onclick="openCloudSettingsModal()">تفعيل السحابة</button>
+        </div>
+        <div style="font-size:0.74rem; line-height:1.55;">لوصول تسجيل دخول وخروج الكادر من موبايلاتهم تلقائياً إلى جهازك، فعّل <strong>الربط السحابي (Firebase)</strong> ثم أعد طباعة <strong>ملصق باركود الحائط</strong>.</div>
+      </div>
+    `;
+  }
+
+  if (chkErr || cStatus === 'auth_needed' || cStatus === 'error') {
+    return `
+      <div class="alert-banner danger" style="margin-bottom:10px;">
+        <div class="alert-banner-top" style="margin-bottom:4px;">
+          <strong style="font-size:0.8rem;">⚠️ تعذر استقبال تسجيلات باركود الحائط</strong>
+          <button type="button" class="btn btn-sm btn-danger" style="padding:3px 9px; font-size:0.72rem;" onclick="openCloudSettingsModal()">إصلاح الربط</button>
+        </div>
+        <div style="font-size:0.74rem; line-height:1.55;">${escapeHTML(chkErr || (typeof cloudLastError !== 'undefined' ? cloudLastError : '') || 'يرجى تسجيل دخول الإدارة في إعدادات السحابة أو تحديث قواعد Firestore Rules.')}</div>
+      </div>
+    `;
+  }
+
+  return `
+    <div class="alert-banner" style="background:#f0fdf4; border-color:#86efac; color:#166534; margin-bottom:10px; padding:8px 11px;">
+      <div class="alert-banner-top" style="margin:0;">
+        <span style="font-size:0.76rem; font-weight:700;">☁️ الاستقبال السحابي من باركود الحائط مفعّل</span>
+        <button type="button" class="btn btn-sm btn-secondary" style="padding:3px 9px; font-size:0.72rem;" onclick="if(typeof pullPendingCloudCheckins==='function') pullPendingCloudCheckins(true)">🔄 تحديث الآن</button>
+      </div>
+    </div>
+  `;
+}
+
 function renderStaffAttendanceLog() {
   const container = document.getElementById('staff-sub-content');
   const logs = state.staffLogs.filter((l) => l.date === selectedStaffLogDate);
 
   container.innerHTML = `
+    ${renderWallQrSyncStatusBanner()}
     <div class="section-header">
       <h2 class="section-title">سجل دوام الكادر</h2>
       <input type="date" class="input" style="max-width:155px" value="${selectedStaffLogDate}" onchange="selectedStaffLogDate=this.value; renderStaffAttendanceLog()" />
@@ -2447,7 +3028,7 @@ function renderStaffAttendanceLog() {
               const isIn = !log.checkOut;
               const m = calcShiftMetrics(log.checkIn, log.checkOut);
               const dur = calcDurationText(log.checkIn, log.checkOut);
-              const stuInfo = t ? getEffectiveTeacherDailyStudents(t.id, log.date, log) : { count: log.studentsCount || 0, names: log.studentsNames || [] };
+              const stuInfo = t ? getEffectiveTeacherDailyStudents(t.id, log.date, log) : { count: log.studentsCount || 0, names: log.studentsNames || [], items: log.studentsDurations || [], totalLectureMinutes: log.totalLectureMinutes || 0 };
               const sc = stuInfo.count;
               return `
                 <div class="item-card">
@@ -2550,7 +3131,7 @@ function renderStaffSalaries() {
               </div>
             </div>
             <div class="item-meta" style="margin-bottom:6px;">
-              حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong> • أيام الدوام: <strong>${st.daysWorkedMonth}</strong> • تقدير اليوم: <strong>${formatMoney(st.dailyEstimatedPay)}</strong>
+              حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong>${st.monthlyLectureMinutes > 0 ? ` • محاضرات الشهر: <strong>${formatMinutesText(st.monthlyLectureMinutes)}</strong>` : ''} • أيام الدوام: <strong>${st.daysWorkedMonth}</strong> • تقدير اليوم: <strong>${formatMoney(st.dailyEstimatedPay)}</strong>
             </div>
             ${renderDailyStudentsBoxHtml(t.id, todayISO(), getTeacherDailyStudentDetails(t.id, todayISO()))}
             <div class="item-actions">
@@ -3082,16 +3663,28 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
     const stuDetails = getTeacherDailyStudentDetails(teacher.id, today);
     const studentsCount = stuDetails.count;
     const studentsNames = stuDetails.names;
+    const studentsDurations = stuDetails.items.map((it) => ({
+      studentId: it.studentId,
+      classId: it.classId,
+      name: it.name,
+      minutes: it.minutes,
+      startTime: it.startTime,
+      endTime: it.endTime
+    }));
+    const totalLectureMinutes = stuDetails.totalLectureMinutes || 0;
     openLog.workedMinutes = m.workedMinutes;
     openLog.lateMinutes = m.lateMinutes;
     openLog.studentsCount = studentsCount;
     openLog.studentsNames = studentsNames;
+    openLog.studentsDurations = studentsDurations;
+    openLog.totalLectureMinutes = totalLectureMinutes;
     const stAfter = calculateTeacherStats(teacher, today);
     openLog.dailyEarning = stAfter.dailyEstimatedPay;
 
     saveState();
     renderCurrentView();
-    const namesInline = studentsNames.length ? ` (${studentsNames.join('، ')})` : '';
+    const namesWithDur = stuDetails.items.map((it) => `${it.name}${it.minutes > 0 ? ` (${formatMinutesText(it.minutes)})` : ''}`);
+    const namesInline = namesWithDur.length ? ` (${namesWithDur.join('، ')})` : '';
     pushNotification(`خروج مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)} • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${studentsCount}${namesInline}`, 'out');
     if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'out', teacher, { date: today, time: nowTime, studentsCount, studentsNames, workedMinutes: m.workedMinutes });
     showToast(`تم تسجيل خروج ${teacher.name} الساعة ${formatTime12h(nowTime)} • الطلاب: ${studentsCount}`, 'success');
@@ -3108,14 +3701,14 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
           <div class="doc-field"><div class="doc-field-label">الدخول</div><div class="doc-field-val" style="color:var(--success)">${formatTime12h(openLog.checkIn)}</div></div>
           <div class="doc-field"><div class="doc-field-label">الخروج</div><div class="doc-field-val" style="color:var(--danger)">${formatTime12h(openLog.checkOut)}</div></div>
           <div class="doc-field"><div class="doc-field-label">مدة التواجد</div><div class="doc-field-val">${mText}</div></div>
-          <div class="doc-field"><div class="doc-field-label">طلاب اليوم</div><div class="doc-field-val">${studentsCount} طالب</div></div>
-          <div class="doc-field full"><div class="doc-field-label">أسماء الطلاب المأخوذين اليوم</div><div class="doc-field-val">${studentsNames.length ? studentsNames.map((n, i) => `${i + 1}. ${escapeHTML(n)}`).join(' • ') : 'لم تُسجَّل أسماء بعد'}</div></div>
+          <div class="doc-field"><div class="doc-field-label">طلاب اليوم</div><div class="doc-field-val">${studentsCount} طالب${totalLectureMinutes > 0 ? ` • ${formatMinutesText(totalLectureMinutes)}` : ''}</div></div>
+          <div class="doc-field full"><div class="doc-field-label">أسماء الطلاب ومدد المحاضرات</div><div class="doc-field-val">${namesWithDur.length ? namesWithDur.map((n, i) => `${i + 1}. ${escapeHTML(n)}`).join(' • ') : 'لم تُسجَّل أسماء بعد'}</div></div>
           <div class="doc-field full"><div class="doc-field-label">التقدير اليومي من الراتب</div><div class="doc-field-val" style="color:var(--primary)">${formatMoney(openLog.dailyEarning)}</div></div>
         </div>
       </div>
       <div style="display:flex; flex-direction:column; gap:8px;">
         <button class="btn btn-whatsapp btn-block" onclick="sendTeacherDailyWhatsApp('${openLog.id}')">إرسال ملخص اليوم للمدرس (واتساب)</button>
-        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\\nالأستاذ: ${escapeHTML(teacher.name)}\\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\\nالمدة: ${escapeHTML(mText)}\\nطلاب اليوم: ${studentsCount}${studentsNames.length ? '\\nأسماء الطلاب: ' + escapeHTML(studentsNames.join('، ')) : ''}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
+        ${state.settings.adminPhone ? `<button class="btn btn-secondary btn-block" onclick="openWhatsApp('${escapeHTML(state.settings.adminPhone)}', 'إشعار خروج مدرس - ${escapeHTML(state.settings.instituteName)}\\nالأستاذ: ${escapeHTML(teacher.name)}\\nالدخول: ${formatTime12h(openLog.checkIn)} | الخروج: ${formatTime12h(openLog.checkOut)}\\nالمدة: ${escapeHTML(mText)}\\nطلاب اليوم: ${studentsCount}${namesWithDur.length ? '\\nالطلاب والمدة: ' + escapeHTML(namesWithDur.join('، ')) : ''}')">إرسال إشعار الخروج لإدارة المعهد (واتساب)</button>` : ''}
       </div>
       `
     );
@@ -3125,6 +3718,7 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
     }
   } else {
     const mIn = calcShiftMetrics(nowTime, null);
+    const inStu = getTeacherDailyStudentDetails(teacher.id, today);
     state.staffLogs.unshift({
       id: uid('log'),
       teacherId: teacher.id,
@@ -3132,12 +3726,20 @@ function processTeacherBarcode(rawCode, selectedTeacherBarcode = null) {
       checkIn: nowTime,
       checkOut: null,
       lateMinutes: mIn.lateMinutes,
-      studentsCount: getTeacherDailyStudentDetails(teacher.id, today).count,
-      studentsNames: getTeacherDailyStudentDetails(teacher.id, today).names
+      studentsCount: inStu.count,
+      studentsNames: inStu.names,
+      studentsDurations: inStu.items.map((it) => ({
+        studentId: it.studentId,
+        classId: it.classId,
+        name: it.name,
+        minutes: it.minutes,
+        startTime: it.startTime,
+        endTime: it.endTime
+      })),
+      totalLectureMinutes: inStu.totalLectureMinutes || 0
     });
     saveState();
     renderCurrentView();
-    const inStu = getTeacherDailyStudentDetails(teacher.id, today);
     const lateTxt = mIn.lateMinutes > 0 ? ` (تأخير ${formatMinutesText(mIn.lateMinutes)})` : '';
     pushNotification(`دخول مدرس: ${teacher.name}`, `الساعة ${formatTime12h(nowTime)}${lateTxt} • طلاب اليوم: ${inStu.count}${inStu.names.length ? ` (${inStu.names.join('، ')})` : ''}`, 'in');
     if (typeof publishCloudCheckinEvent === 'function') publishCloudCheckinEvent('teacher', 'in', teacher, { date: today, time: nowTime, studentsCount: inStu.count, studentsNames: inStu.names });
@@ -3847,7 +4449,8 @@ function importBackup(e) {
         ...parsed,
         settings: { ...def.settings, ...(parsed.settings || {}) },
         attendanceTimes: parsed.attendanceTimes || {},
-      attendanceTeachers: parsed.attendanceTeachers || {}
+        attendanceTeachers: parsed.attendanceTeachers || {},
+        attendanceDurations: parsed.attendanceDurations || {}
       };
       saveState();
       closeModal();
@@ -3875,10 +4478,15 @@ function clearAllData() {
     attendance: {},
     attendanceTimes: {},
     attendanceTeachers: {},
+    attendanceDurations: {},
     exams: [],
     staffLogs: []
   };
   selectedAttClassId = '';
+  try {
+    localStorage.setItem('institute_checkins_cleared_at', String(Date.now()));
+    localStorage.removeItem('institute_processed_checkins_v1');
+  } catch {}
   saveState();
   closeModal();
   showToast('تم تصفير البرنامج بالكامل، يمكنك الآن إضافة بياناتك', 'success');

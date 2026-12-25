@@ -4,6 +4,8 @@
 
 const CLOUD_CONFIG_KEY = 'institute_cloud_config_v1';
 const CLOUD_DEVICE_ID_KEY = 'institute_device_id_v1';
+const CLOUD_PROCESSED_CHECKINS_KEY = 'institute_processed_checkins_v1';
+const CLOUD_CHECKINS_LOOKBACK_MS = 48 * 60 * 60 * 1000; // 48 hours
 const FIREBASE_SDK_VER = '10.12.2';
 
 let cloudApp = null;
@@ -11,13 +13,50 @@ let cloudDb = null;
 let cloudAuth = null;
 let cloudUnsubDoc = null;
 let cloudUnsubCheckins = null;
+let cloudUnsubAuth = null;
+let cloudPollTimer = null;
+let cloudLifecycleBound = false;
+let cloudPullCheckinsInFlight = false;
 let cloudApplyingRemote = false;
 let cloudPushTimer = null;
 let cloudStatus = 'off'; // 'off' | 'connecting' | 'online' | 'error' | 'auth_needed'
 let cloudLastError = '';
+let cloudCheckinsError = '';
 let cloudLastSyncAt = null;
 let cloudSdkPromise = null;
 let cloudAuthUser = null;
+const cloudUnmatchedCheckinIds = new Set();
+
+function getProcessedCheckinIds() {
+  try {
+    const raw = localStorage.getItem(CLOUD_PROCESSED_CHECKINS_KEY);
+    const arr = raw ? JSON.parse(raw) : [];
+    return Array.isArray(arr) ? arr : [];
+  } catch {
+    return [];
+  }
+}
+
+function hasProcessedCheckinId(evId) {
+  if (!evId) return false;
+  return getProcessedCheckinIds().includes(evId);
+}
+
+function markCheckinIdProcessed(evId) {
+  if (!evId) return;
+  try {
+    const arr = getProcessedCheckinIds();
+    if (!arr.includes(evId)) {
+      arr.push(evId);
+      const trimmed = arr.length > 500 ? arr.slice(arr.length - 500) : arr;
+      localStorage.setItem(CLOUD_PROCESSED_CHECKINS_KEY, JSON.stringify(trimmed));
+    }
+  } catch {}
+}
+
+function getCheckinsClearedAt() {
+  return Number(localStorage.getItem('institute_checkins_cleared_at') || 0);
+}
 
 function getDeviceId() {
   let id = localStorage.getItem(CLOUD_DEVICE_ID_KEY);
@@ -130,6 +169,29 @@ function stopCloudListeners() {
     try { cloudUnsubCheckins(); } catch {}
     cloudUnsubCheckins = null;
   }
+  if (cloudPollTimer) {
+    clearInterval(cloudPollTimer);
+    cloudPollTimer = null;
+  }
+}
+
+function bindCloudLifecycleEvents() {
+  if (cloudLifecycleBound) return;
+  cloudLifecycleBound = true;
+  const onWake = () => {
+    const cfg = getCloudConfig();
+    if (!cfg.enabled || !cloudDb) return;
+    if (cloudStatus === 'error' || cloudCheckinsError) {
+      attachCloudListeners(cfg);
+    } else {
+      pullPendingCloudCheckins(false);
+    }
+  };
+  document.addEventListener('visibilitychange', () => {
+    if (document.visibilityState === 'visible') onWake();
+  });
+  window.addEventListener('focus', onWake);
+  window.addEventListener('online', onWake);
 }
 
 function sanitizeCode(code) {
@@ -371,6 +433,13 @@ async function syncPublicRosterToCloud(cfg) {
 
 async function initCloudSync() {
   stopCloudListeners();
+  if (typeof cloudUnsubAuth === 'function') {
+    try { cloudUnsubAuth(); } catch {}
+    cloudUnsubAuth = null;
+  }
+  cloudCheckinsError = '';
+  bindCloudLifecycleEvents();
+
   const cfg = getCloudConfig();
   if (!cfg.enabled || !cfg.apiKey || !cfg.projectId) {
     setCloudStatus('off');
@@ -400,8 +469,24 @@ async function initCloudSync() {
 
     if (cloudAuth) {
       cloudAuthUser = cloudAuth.currentUser || null;
-      cloudAuth.onAuthStateChanged((user) => {
+      let lastAuthUid = cloudAuthUser ? cloudAuthUser.uid : null;
+      cloudUnsubAuth = cloudAuth.onAuthStateChanged((user) => {
         cloudAuthUser = user || null;
+        const nextUid = user ? user.uid : null;
+        updateCloudBadgeUI();
+        // Critical fix: Firebase Auth restores persisted sessions asynchronously after page load.
+        // Re-attach listeners & pull missed wall QR check-ins as soon as admin auth resolves!
+        if (nextUid !== lastAuthUid) {
+          lastAuthUid = nextUid;
+          const liveCfg = getCloudConfig();
+          if (liveCfg.enabled && cloudDb) {
+            cloudCheckinsError = '';
+            attachCloudListeners(liveCfg);
+            if (user) {
+              pullPendingCloudCheckins(false);
+            }
+          }
+        }
       });
     }
 
@@ -417,6 +502,7 @@ function attachCloudListeners(cfg) {
   stopCloudListeners();
   if (!cloudDb) return;
 
+  cloudCheckinsError = '';
   const docRef = getInstituteDocRef(cfg);
   const myDeviceId = getDeviceId();
   let firstSnapshot = true;
@@ -431,11 +517,13 @@ function attachCloudListeners(cfg) {
       }
       if (!snap.exists) {
         firstSnapshot = false;
+        pullPendingCloudCheckins(false, { reconcileMissing: true });
         return;
       }
       const remote = snap.data();
       if (!remote || !remote.payload) {
         firstSnapshot = false;
+        pullPendingCloudCheckins(false, { reconcileMissing: true });
         return;
       }
       const remoteTs = Number(remote.updatedAt) || 0;
@@ -443,6 +531,7 @@ function attachCloudListeners(cfg) {
 
       // Ignore own echo
       if (remote.updatedBy === myDeviceId && !firstSnapshot) return;
+      const wasFirst = firstSnapshot;
       firstSnapshot = false;
 
       if (remoteTs > localTs) {
@@ -464,10 +553,12 @@ function attachCloudListeners(cfg) {
             attendance: parsed.attendance || {},
             attendanceTimes: parsed.attendanceTimes || {},
             attendanceTeachers: parsed.attendanceTeachers || {},
+            attendanceDurations: parsed.attendanceDurations || {},
             exams: parsed.exams || [],
             staffLogs: parsed.staffLogs || [],
             notifications: parsed.notifications || []
           };
+          cloudUnmatchedCheckinIds.clear();
           localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
           localStorage.setItem('institute_state_updated_at', String(remoteTs));
           renderCurrentView();
@@ -476,6 +567,10 @@ function attachCloudListeners(cfg) {
         } finally {
           cloudApplyingRemote = false;
         }
+        // Reconcile any wall QR check-ins that aren't in the remote snapshot yet
+        pullPendingCloudCheckins(false, { reconcileMissing: true });
+      } else if (wasFirst) {
+        pullPendingCloudCheckins(false, { reconcileMissing: true });
       }
     },
     (err) => {
@@ -485,180 +580,415 @@ function attachCloudListeners(cfg) {
       } else {
         setCloudStatus('error', err?.message || 'انقطع الاتصال بقاعدة البيانات');
       }
+      if (typeof currentView !== 'undefined' && currentView === 'staff' && typeof renderCurrentView === 'function') {
+        renderCurrentView();
+      }
     }
   );
 
-  // Listen to real-time check-in/out events from OTHER devices (wall QR scans!)
-  // Default lookback: start of today so check-ins scanned while admin app was closed are never missed
-  const startOfTodayTs = new Date(`${todayISO()}T00:00:00`).getTime();
-  const savedSeenTs = Number(localStorage.getItem('institute_last_checkin_seen') || 0);
-  const sinceTs = savedSeenTs > 0 ? Math.min(savedSeenTs, Date.now()) : startOfTodayTs;
+  // Listen to real-time check-in/out events from wall QR scans over a wide 48h window.
+  // Using descending order + limit(200) ensures newest events are never cut off and clock skew never skips events.
+  const lookbackTs = Date.now() - CLOUD_CHECKINS_LOOKBACK_MS;
 
   cloudUnsubCheckins = getCheckinsColRef(cfg)
-    .where('ts', '>', sinceTs)
-    .orderBy('ts', 'asc')
-    .limit(100)
+    .where('ts', '>=', lookbackTs)
+    .orderBy('ts', 'desc')
+    .limit(200)
     .onSnapshot(
       (qs) => {
-        let maxTs = Number(localStorage.getItem('institute_last_checkin_seen') || sinceTs);
+        const hadErr = Boolean(cloudCheckinsError);
+        cloudCheckinsError = '';
+        const addedEvents = [];
         qs.docChanges().forEach((chg) => {
           if (chg.type !== 'added') return;
           const ev = chg.doc.data() || {};
           if (!ev.id) ev.id = chg.doc.id;
-          const ts = Number(ev.ts) || 0;
-          if (ts > maxTs) maxTs = ts;
-          if (ev.deviceId === myDeviceId) return; // Already handled locally
-          handleIncomingCloudCheckin(ev);
+          addedEvents.push(ev);
         });
-        if (maxTs > 0) localStorage.setItem('institute_last_checkin_seen', String(maxTs));
+        const applied = addedEvents.length
+          ? processCloudCheckinBatch(addedEvents, { myDeviceId })
+          : 0;
+        if (hadErr && applied === 0 && typeof currentView !== 'undefined' && currentView === 'staff' && typeof renderCurrentView === 'function') {
+          renderCurrentView();
+        }
       },
-      () => {}
+      (err) => {
+        const code = String(err?.code || '');
+        if (code.includes('permission-denied')) {
+          cloudCheckinsError = 'قواعد الحماية (Firestore Rules) تمنع قراءة تسجيلات باركود الحائط — سجّل دخول الإدارة من إعدادات السحابة أو انسخ القواعد المحدّثة.';
+          if (cloudStatus !== 'auth_needed') {
+            setCloudStatus('auth_needed', 'قواعد الحماية تتطلب تسجيل دخول الإدارة');
+          }
+        } else {
+          cloudCheckinsError = err?.message || 'تعذر استقبال تسجيلات باركود الحائط من السحابة';
+        }
+        if (typeof currentView !== 'undefined' && currentView === 'staff' && typeof renderCurrentView === 'function') {
+          renderCurrentView();
+        }
+      }
     );
+
+  // Periodic background-safe poll every 30s while app is open & online (guards against mobile WebSocket stalls)
+  cloudPollTimer = setInterval(() => {
+    if (document.visibilityState === 'visible' && navigator.onLine !== false) {
+      pullPendingCloudCheckins(false);
+    }
+  }, 30000);
+
+  // Also run an immediate pull in case listener served stale cache first
+  pullPendingCloudCheckins(false);
 }
 
-function handleIncomingCloudCheckin(ev) {
+function processCloudCheckinBatch(events, opts = {}) {
+  if (!Array.isArray(events) || events.length === 0) return 0;
+  const myDeviceId = opts.myDeviceId || getDeviceId();
+  const clearedAt = getCheckinsClearedAt();
+  const reconcileMissing = Boolean(opts.reconcileMissing);
+
+  // Process chronologically (oldest -> newest) so check-ins always precede check-outs
+  const sorted = [...events].sort((a, b) => (Number(a.ts) || 0) - (Number(b.ts) || 0));
+  const deferUi = sorted.length > 1;
+
+  let appliedCount = 0;
+  let mutatedAny = false;
+  let lastTitle = '';
+
+  sorted.forEach((ev) => {
+    if (!ev || typeof ev !== 'object') return;
+    const evTs = Number(ev.ts) || 0;
+    if (clearedAt > 0 && evTs > 0 && evTs < clearedAt) return;
+    // Only skip own echo if it was NOT submitted via the wall QR kiosk
+    // (wall QR kiosk writes directly to Firestore without modifying local admin state.staffLogs)
+    if (ev.deviceId === myDeviceId && ev.source !== 'wall_qr') return;
+
+    const res = handleIncomingCloudCheckin(ev, { deferUi, reconcileMissing });
+    if (res && res.applied) {
+      appliedCount++;
+      if (res.title) lastTitle = res.title;
+      if (res.mutated) mutatedAny = true;
+    }
+  });
+
+  if (appliedCount > 0 && deferUi) {
+    updateNotifBadge();
+    playNotifChime();
+    const toastMsg =
+      appliedCount === 1 && lastTitle
+        ? `🔔 ${lastTitle}`
+        : `🔔 تم تسجيل ${appliedCount} حركة حضور/خروج من باركود الحائط`;
+    showToast(toastMsg, 'success');
+  }
+
+  if (mutatedAny) {
+    localStorage.setItem('institute_state_updated_at', String(Date.now()));
+    if (deferUi) {
+      renderCurrentView();
+      scheduleCloudPush();
+    }
+  }
+
+  return appliedCount;
+}
+
+function normalizeMatchText(v) {
+  return String(v || '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+function handleIncomingCloudCheckin(ev, opts = {}) {
   const evId = ev.id || '';
   const evDate = ev.date || todayISO();
   const evTime = ev.time || new Date().toTimeString().slice(0, 5);
+  const deferUi = Boolean(opts.deferUi);
+  const reconcileMissing = Boolean(opts.reconcileMissing);
 
-  // Avoid duplicate processing by cloud event ID
-  const alreadyNotified = evId && (state.notifications || []).some((n) => n.cloudEventId === evId);
-  const alreadyLogged = evId && (state.staffLogs || []).some((l) => l.cloudInEventId === evId || l.cloudOutEventId === evId);
-  if (alreadyNotified || alreadyLogged) return;
+  const alreadyNotified = Boolean(evId && (state.notifications || []).some((n) => n.cloudEventId === evId));
+  const alreadyLogged = Boolean(evId && (state.staffLogs || []).some((l) => l.cloudInEventId === evId || l.cloudOutEventId === evId));
+
+  if (ev.personType === 'teacher') {
+    if (alreadyLogged) {
+      markCheckinIdProcessed(evId);
+      return { applied: false, mutated: false };
+    }
+    if (!reconcileMissing && evId && (alreadyNotified || hasProcessedCheckinId(evId))) {
+      return { applied: false, mutated: false };
+    }
+  } else {
+    if (alreadyNotified || alreadyLogged || (evId && hasProcessedCheckinId(evId))) {
+      return { applied: false, mutated: false };
+    }
+  }
 
   let appliedAction = ev.action === 'out' ? 'out' : 'in';
   let stateMutated = false;
   let extraBody = '';
+  let matchedPerson = null;
 
   cloudApplyingRemote = true;
   try {
     if (ev.personType === 'teacher') {
+      const evCodeNorm = normalizeMatchText(ev.barcode);
+      const evNameNorm = normalizeMatchText(ev.name);
       const teacher = (state.teachers || []).find(
         (t) =>
           (ev.personId && t.id === ev.personId) ||
-          (ev.barcode && String(t.barcode || '').toLowerCase() === String(ev.barcode).toLowerCase()) ||
-          (ev.name && t.name === ev.name)
+          (evCodeNorm && normalizeMatchText(t.barcode) === evCodeNorm) ||
+          (evNameNorm && normalizeMatchText(t.name) === evNameNorm)
       );
 
-      if (teacher) {
-        if (!state.staffLogs) state.staffLogs = [];
-        const openLog = state.staffLogs.find((l) => l.teacherId === teacher.id && l.date === evDate && !l.checkOut);
-        const shouldCheckout =
-          ev.action === 'out' ||
-          (ev.action === 'toggle' && Boolean(openLog)) ||
-          (ev.action === 'in' && openLog && Math.abs(timeToMinutes(evTime) - timeToMinutes(openLog.checkIn)) >= 2);
+      if (!teacher) {
+        // Defer without marking permanently processed in case remote teachers list hasn't finished loading yet
+        if (evId) cloudUnmatchedCheckinIds.add(evId);
+        return { applied: false, mutated: false };
+      }
+      matchedPerson = teacher;
+      if (evId) cloudUnmatchedCheckinIds.delete(evId);
 
-        if (shouldCheckout && openLog) {
-          appliedAction = 'out';
-          openLog.checkOut = evTime;
-          openLog.cloudOutEventId = evId;
-          const m = calcShiftMetrics(openLog.checkIn, openLog.checkOut);
-          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
-          openLog.workedMinutes = m.workedMinutes;
-          openLog.lateMinutes = m.lateMinutes;
-          openLog.studentsCount = stuDetails.count;
-          openLog.studentsNames = stuDetails.names;
-          const stAfter = calculateTeacherStats(teacher, evDate);
-          openLog.dailyEarning = stAfter.dailyEstimatedPay;
-          const namesTxt = stuDetails.names.length ? ` (${stuDetails.names.join('، ')})` : '';
-          extraBody = ` • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${stuDetails.count}${namesTxt}`;
-          stateMutated = true;
-        } else if (ev.action === 'out' && !openLog) {
-          appliedAction = 'out';
-          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
-          state.staffLogs.unshift({
-            id: uid('log'),
-            teacherId: teacher.id,
-            date: evDate,
-            checkIn: evTime,
-            checkOut: evTime,
-            workedMinutes: 0,
-            lateMinutes: 0,
-            studentsCount: stuDetails.count,
-            studentsNames: stuDetails.names,
-            cloudOutEventId: evId
-          });
-          stateMutated = true;
-        } else if (!openLog) {
-          appliedAction = 'in';
-          const mIn = calcShiftMetrics(evTime, null);
-          const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
-          state.staffLogs.unshift({
-            id: uid('log'),
-            teacherId: teacher.id,
-            date: evDate,
-            checkIn: evTime,
-            checkOut: null,
-            lateMinutes: mIn.lateMinutes,
-            studentsCount: stuDetails.count,
-            studentsNames: stuDetails.names,
-            cloudInEventId: evId
-          });
-          const lateTxt = mIn.lateMinutes > 0 ? ` • تأخير ${formatMinutesText(mIn.lateMinutes)}` : '';
-          extraBody = `${lateTxt} • طلاب اليوم: ${stuDetails.count}`;
-          stateMutated = true;
-        }
+      if (!state.staffLogs) state.staffLogs = [];
+      // During reconciliation after a remote state overwrite, avoid duplicating an already-present log with identical timestamp
+      const duplicateByTime = reconcileMissing && state.staffLogs.some(
+        (l) => l.teacherId === teacher.id && l.date === evDate && (
+          (ev.action === 'out' && l.checkOut === evTime) ||
+          (ev.action !== 'out' && l.checkIn === evTime)
+        )
+      );
+      if (duplicateByTime) {
+        markCheckinIdProcessed(evId);
+        return { applied: false, mutated: false };
+      }
+
+      const openLog = state.staffLogs.find((l) => l.teacherId === teacher.id && l.date === evDate && !l.checkOut);
+      const shouldCheckout =
+        ev.action === 'out' ||
+        (ev.action === 'toggle' && Boolean(openLog)) ||
+        (ev.action === 'in' && openLog && Math.abs(timeToMinutes(evTime) - timeToMinutes(openLog.checkIn)) >= 2);
+
+      if (shouldCheckout && openLog) {
+        appliedAction = 'out';
+        openLog.checkOut = evTime;
+        openLog.cloudOutEventId = evId;
+        const m = calcShiftMetrics(openLog.checkIn, openLog.checkOut);
+        const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+        openLog.workedMinutes = m.workedMinutes;
+        openLog.lateMinutes = m.lateMinutes;
+        openLog.studentsCount = stuDetails.count;
+        openLog.studentsNames = stuDetails.names;
+        openLog.studentsDurations = stuDetails.studentsDurations || {};
+        openLog.totalLectureMinutes = stuDetails.totalLectureMinutes || 0;
+        const stAfter = calculateTeacherStats(teacher, evDate);
+        openLog.dailyEarning = stAfter.dailyEstimatedPay;
+        const namesTxt = stuDetails.names.length ? ` (${stuDetails.names.join('، ')})` : '';
+        const durTxt = stuDetails.totalLectureMinutes > 0 ? ` • محاضرات: ${formatMinutesText(stuDetails.totalLectureMinutes)}` : '';
+        extraBody = ` • المدة: ${formatMinutesText(m.workedMinutes)} • طلاب اليوم: ${stuDetails.count}${namesTxt}${durTxt}`;
+        stateMutated = true;
+      } else if (ev.action === 'out' && !openLog) {
+        appliedAction = 'out';
+        const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+        state.staffLogs.unshift({
+          id: uid('log'),
+          teacherId: teacher.id,
+          date: evDate,
+          checkIn: evTime,
+          checkOut: evTime,
+          workedMinutes: 0,
+          lateMinutes: 0,
+          studentsCount: stuDetails.count,
+          studentsNames: stuDetails.names,
+          studentsDurations: stuDetails.studentsDurations || {},
+          totalLectureMinutes: stuDetails.totalLectureMinutes || 0,
+          cloudOutEventId: evId
+        });
+        stateMutated = true;
+      } else if (!openLog) {
+        appliedAction = 'in';
+        const mIn = calcShiftMetrics(evTime, null);
+        const stuDetails = getTeacherDailyStudentDetails(teacher.id, evDate);
+        state.staffLogs.unshift({
+          id: uid('log'),
+          teacherId: teacher.id,
+          date: evDate,
+          checkIn: evTime,
+          checkOut: null,
+          lateMinutes: mIn.lateMinutes,
+          studentsCount: stuDetails.count,
+          studentsNames: stuDetails.names,
+          studentsDurations: stuDetails.studentsDurations || {},
+          totalLectureMinutes: stuDetails.totalLectureMinutes || 0,
+          cloudInEventId: evId
+        });
+        const lateTxt = mIn.lateMinutes > 0 ? ` • تأخير ${formatMinutesText(mIn.lateMinutes)}` : '';
+        extraBody = `${lateTxt} • طلاب اليوم: ${stuDetails.count}`;
+        stateMutated = true;
+      } else {
+        // Duplicate check-in tap within 2 minutes while already checked in: mark processed so it won't loop
+        markCheckinIdProcessed(evId);
+        return { applied: false, mutated: false };
       }
     } else if (ev.personType === 'student') {
+      const evCodeNorm = normalizeMatchText(ev.barcode);
+      const evNameNorm = normalizeMatchText(ev.name);
       const student = (state.students || []).find(
         (s) =>
           (ev.personId && s.id === ev.personId) ||
-          (ev.barcode && String(s.barcode || '').toLowerCase() === String(ev.barcode).toLowerCase()) ||
-          (ev.name && s.name === ev.name)
+          (evCodeNorm && normalizeMatchText(s.barcode) === evCodeNorm) ||
+          (evNameNorm && normalizeMatchText(s.name) === evNameNorm)
       );
-      if (student && student.classId) {
-        const key = `${evDate}::${student.classId}`;
-        if (!state.attendance) state.attendance = {};
-        if (!state.attendance[key]) state.attendance[key] = {};
-        if (!state.attendanceTimes) state.attendanceTimes = {};
-        if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
-        const rec = state.attendanceTimes[key][student.id] || { checkIn: null, checkOut: null };
-        if (ev.action === 'out' || (rec.checkIn && !rec.checkOut && ev.action === 'toggle')) {
-          appliedAction = 'out';
-          rec.checkOut = evTime;
-        } else {
-          appliedAction = 'in';
-          rec.checkIn = evTime;
-          rec.checkOut = null;
-        }
-        state.attendance[key][student.id] = 'present';
-        state.attendanceTimes[key][student.id] = rec;
-        stateMutated = true;
+      if (!student || !student.classId) {
+        if (evId) cloudUnmatchedCheckinIds.add(evId);
+        return { applied: false, mutated: false };
       }
+      matchedPerson = student;
+      if (evId) cloudUnmatchedCheckinIds.delete(evId);
+
+      const key = `${evDate}::${student.classId}`;
+      if (!state.attendance) state.attendance = {};
+      if (!state.attendance[key]) state.attendance[key] = {};
+      if (!state.attendanceTimes) state.attendanceTimes = {};
+      if (!state.attendanceTimes[key]) state.attendanceTimes[key] = {};
+      const rec = state.attendanceTimes[key][student.id] || { checkIn: null, checkOut: null };
+      if (ev.action === 'out' || (rec.checkIn && !rec.checkOut && ev.action === 'toggle')) {
+        appliedAction = 'out';
+        rec.checkOut = evTime;
+      } else {
+        appliedAction = 'in';
+        rec.checkIn = evTime;
+        rec.checkOut = null;
+      }
+      state.attendance[key][student.id] = 'present';
+      state.attendanceTimes[key][student.id] = rec;
+      stateMutated = true;
     }
 
+    const displayName = matchedPerson?.name || ev.name || '';
     const title = appliedAction === 'out'
-      ? `خروج ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`
-      : `دخول ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${ev.name || ''}`;
+      ? `خروج ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${displayName}`
+      : `دخول ${ev.personType === 'student' ? 'طالب' : 'مدرس'}: ${displayName}`;
     const body = `الساعة ${formatTime12h(evTime)} • ${evDate}${extraBody} (عبر باركود الحائط)`;
 
-    if (!state.notifications) state.notifications = [];
-    state.notifications.unshift({
-      id: uid('ntf'),
-      cloudEventId: evId,
-      title,
-      body,
-      type: appliedAction === 'out' ? 'out' : 'in',
-      date: evDate,
-      time: evTime,
-      read: false
-    });
-    if (state.notifications.length > 80) state.notifications = state.notifications.slice(0, 80);
-    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
-
-    updateNotifBadge();
-    playNotifChime();
-    showToast(`🔔 ${title}`, 'success');
-    if ('Notification' in window && Notification.permission === 'granted') {
-      try { new Notification(title, { body }); } catch {}
+    if (!alreadyNotified) {
+      if (!state.notifications) state.notifications = [];
+      state.notifications.unshift({
+        id: uid('ntf'),
+        cloudEventId: evId,
+        title,
+        body,
+        type: appliedAction === 'out' ? 'out' : 'in',
+        date: evDate,
+        time: evTime,
+        read: false
+      });
+      if (state.notifications.length > 80) state.notifications = state.notifications.slice(0, 80);
     }
+
+    markCheckinIdProcessed(evId);
+    localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
+    if (stateMutated) {
+      localStorage.setItem('institute_state_updated_at', String(Date.now()));
+    }
+
+    if (!deferUi) {
+      updateNotifBadge();
+      playNotifChime();
+      showToast(`🔔 ${title}`, 'success');
+      if ('Notification' in window && Notification.permission === 'granted') {
+        try { new Notification(title, { body }); } catch {}
+      }
+    }
+    return { applied: true, mutated: stateMutated, title };
   } finally {
     cloudApplyingRemote = false;
+    if (stateMutated && !deferUi) {
+      renderCurrentView();
+      scheduleCloudPush();
+    }
+  }
+}
+
+async function pullPendingCloudCheckins(showToastResult = false, opts = {}) {
+  const cfg = getCloudConfig();
+  if (!cfg.enabled || !cfg.projectId || !cfg.apiKey) {
+    if (showToastResult) showToast('الربط السحابي غير مفعّل بعد — فعّله من الإعدادات', 'error');
+    return 0;
+  }
+  if (!cloudDb) {
+    const ok = await initCloudSync();
+    if (!ok || !cloudDb) {
+      if (showToastResult) showToast('تعذر الاتصال بقاعدة البيانات السحابية', 'error');
+      return 0;
+    }
+  }
+  if (cloudPullCheckinsInFlight) {
+    if (showToastResult) showToast('جاري التحديث من السحابة...', 'default');
+    return 0;
   }
 
-  if (stateMutated) {
-    renderCurrentView();
-    scheduleCloudPush();
+  cloudPullCheckinsInFlight = true;
+  try {
+    const lookbackTs = Date.now() - CLOUD_CHECKINS_LOOKBACK_MS;
+    const query = getCheckinsColRef(cfg)
+      .where('ts', '>=', lookbackTs)
+      .orderBy('ts', 'desc')
+      .limit(200);
+
+    let qs = null;
+    try {
+      qs = await query.get({ source: 'server' });
+    } catch (serverErr) {
+      const sCode = String(serverErr?.code || '');
+      if (sCode.includes('permission-denied')) throw serverErr;
+      // Offline / transient network fallback to default cache+server
+      qs = await query.get();
+    }
+
+    const hadErr = Boolean(cloudCheckinsError);
+    cloudCheckinsError = '';
+    const events = [];
+    qs.forEach((doc) => {
+      const ev = doc.data() || {};
+      if (!ev.id) ev.id = doc.id;
+      events.push(ev);
+    });
+
+    const appliedCount = processCloudCheckinBatch(events, {
+      myDeviceId: getDeviceId(),
+      reconcileMissing: Boolean(opts.reconcileMissing)
+    });
+
+    cloudLastSyncAt = Date.now();
+    if (cloudStatus === 'auth_needed' || cloudStatus === 'error') {
+      setCloudStatus('online');
+    } else {
+      updateCloudBadgeUI();
+    }
+
+    if (hadErr && appliedCount === 0 && typeof currentView !== 'undefined' && currentView === 'staff' && typeof renderCurrentView === 'function') {
+      renderCurrentView();
+    }
+
+    if (showToastResult) {
+      if (appliedCount > 0) {
+        showToast(`تم جلب ${appliedCount} تسجيل جديد من باركود الحائط ✓`, 'success');
+      } else {
+        showToast('سجل الدوام محدّث بالكامل — لا توجد تسجيلات جديدة ✓', 'success');
+      }
+    }
+    return appliedCount;
+  } catch (err) {
+    const code = String(err?.code || '');
+    if (code.includes('permission-denied')) {
+      cloudCheckinsError = 'قواعد الحماية (Firestore Rules) تمنع قراءة تسجيلات باركود الحائط — سجّل دخول الإدارة من إعدادات السحابة أو انسخ القواعد المحدّثة.';
+      setCloudStatus('auth_needed', 'قواعد الحماية تتطلب تسجيل دخول الإدارة');
+    } else {
+      cloudCheckinsError = err?.message || 'تعذر جلب تسجيلات باركود الحائط من السحابة';
+    }
+    if (typeof currentView !== 'undefined' && currentView === 'staff' && typeof renderCurrentView === 'function') {
+      renderCurrentView();
+    }
+    if (showToastResult) {
+      showToast(`تعذر التحديث: ${cloudCheckinsError}`, 'error');
+    }
+    return 0;
+  } finally {
+    cloudPullCheckinsInFlight = false;
   }
 }
 
@@ -732,15 +1062,19 @@ async function pullStateFromCloud(showMessage = true) {
       settings: { ...def.settings, ...(parsed.settings || {}) },
       attendanceTimes: parsed.attendanceTimes || {},
       attendanceTeachers: parsed.attendanceTeachers || {},
+      attendanceDurations: parsed.attendanceDurations || {},
       manualPayments: parsed.manualPayments || [],
       notifications: parsed.notifications || []
     };
+    cloudUnmatchedCheckinIds.clear();
     localStorage.setItem(STORAGE_KEY, JSON.stringify(state));
     localStorage.setItem('institute_state_updated_at', String(remote.updatedAt || Date.now()));
     cloudApplyingRemote = false;
     cloudLastSyncAt = Date.now();
     setCloudStatus('online');
     renderCurrentView();
+    // Immediately pull & reconcile any wall QR check-ins after applying remote snapshot
+    await pullPendingCloudCheckins(false, { reconcileMissing: true });
     if (showMessage) showToast('تم جلب أحدث نسخة من السحابة بنجاح', 'success');
     return true;
   } catch (err) {
@@ -782,8 +1116,10 @@ async function cloudSignInAdmin(email, password) {
   try {
     const res = await cloudAuth.signInWithEmailAndPassword(email.trim(), password);
     cloudAuthUser = res.user;
+    cloudCheckinsError = '';
     showToast(`تم تسجيل دخول الإدارة: ${res.user.email}`, 'success');
     attachCloudListeners(getCloudConfig());
+    await pullPendingCloudCheckins(false);
     openCloudSettingsModal();
     return true;
   } catch (err) {
@@ -897,12 +1233,13 @@ function openCloudSettingsModal() {
   openModal(
     'الربط السحابي (Firebase Firestore)',
     `
-    <div class="alert-banner ${cloudStatus === 'online' ? '' : (cloudStatus === 'error' || cloudStatus === 'auth_needed' ? 'danger' : '')}" style="${cloudStatus === 'online' ? 'background:#f0fdf4; border-color:#86efac; color:#166534;' : ''}">
+    <div class="alert-banner ${cloudStatus === 'online' && !cloudCheckinsError ? '' : (cloudStatus === 'error' || cloudStatus === 'auth_needed' || cloudCheckinsError ? 'danger' : '')}" style="${cloudStatus === 'online' && !cloudCheckinsError ? 'background:#f0fdf4; border-color:#86efac; color:#166534;' : ''}">
       <div class="alert-banner-top" style="margin:0;">
         <strong style="font-size:0.86rem;">الحالة: ${escapeHTML(statusTxt)}</strong>
         ${cfg.enabled ? `<span class="badge badge-teal">${escapeHTML(sanitizeCode(cfg.instituteCode))}</span>` : ''}
       </div>
       ${cloudLastError ? `<div style="font-size:0.75rem; margin-top:4px;">${escapeHTML(cloudLastError)}</div>` : ''}
+      ${cloudCheckinsError ? `<div style="font-size:0.75rem; margin-top:4px;"><strong>تنبيه باركود الحائط:</strong> ${escapeHTML(cloudCheckinsError)}</div>` : ''}
     </div>
 
     ${signedInTxt}
@@ -952,6 +1289,7 @@ function openCloudSettingsModal() {
       <button type="button" class="btn btn-secondary" onclick="pushStateToCloud(true)">↑ رفع البيانات للسحابة</button>
       <button type="button" class="btn btn-secondary" onclick="pullStateFromCloud(true)">↓ جلب من السحابة</button>
     </div>
+    ${cfg.enabled ? `<button type="button" class="btn btn-amber btn-block" style="margin-top:8px;" onclick="pullPendingCloudCheckins(true)">🔄 جلب تسجيلات باركود الحائط الآن</button>` : ''}
 
     <hr style="border:none; border-top:1px solid var(--border); margin:14px 0;" />
     <div style="font-size:0.8rem; font-weight:800; color:var(--primary); margin-bottom:6px;">قواعد الحماية الجاهزة (Firestore Rules)</div>
@@ -992,6 +1330,11 @@ async function saveCloudSettingsForm(e) {
     openCloudSettingsModal();
   } else {
     stopCloudListeners();
+    if (typeof cloudUnsubAuth === 'function') {
+      try { cloudUnsubAuth(); } catch {}
+      cloudUnsubAuth = null;
+    }
+    cloudCheckinsError = '';
     setCloudStatus('off');
     showToast('تم إيقاف المزامنة السحابية (الوضع المحلي فقط)');
     openCloudSettingsModal();
