@@ -492,7 +492,7 @@ function syncTeacherLogsForDate(dateStr, teacherIds = []) {
       }));
       l.totalLectureMinutes = det.totalLectureMinutes;
       const t = state.teachers.find((x) => x.id === l.teacherId);
-      if (t && l.checkOut) {
+      if (t) {
         l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
       }
     }
@@ -1066,7 +1066,7 @@ function saveTeacherDailyStudentsForm(e, teacherId, dateStr, logId) {
       l.studentsDurations = presentDurations;
       l.totalLectureMinutes = totalLectureMinutes;
       const t = state.teachers.find((x) => x.id === teacherId);
-      if (t && l.checkOut) {
+      if (t) {
         l.dailyEarning = calculateTeacherStats(t, dateStr).dailyEstimatedPay;
       }
     }
@@ -1317,6 +1317,7 @@ let financeSubTab = 'payments'; // 'payments' | 'expenses'
 let selectedAttClassId = state.classes[0]?.id || '';
 let selectedAttDate = todayISO();
 let selectedStaffLogDate = todayISO();
+let selectedSalaryDate = todayISO();
 let studentSearch = '';
 let studentClassFilter = 'all';
 let studentStatusFilter = 'all'; // 'all' | 'debtors' | 'paid'
@@ -1388,22 +1389,14 @@ function closeModal() {
   document.getElementById('modal-body').innerHTML = '';
 }
 
-// Salary Calculation Engine (Supports percent, per_student, hourly shift time, and daily students)
+// Salary Calculation Engine (Supports daily_fixed, per_daily_student, lecture_hourly, hourly, daily_students_percent, percent, per_student)
 function calculateTeacherStats(teacher, refDate = todayISO()) {
   const teacherClasses = state.classes.filter((c) => c.teacherId === teacher.id);
   const classIds = new Set(teacherClasses.map((c) => c.id));
-  const teacherStudents = state.students.filter((s) => classIds.has(s.classId));
-
-  let totalFees = 0;
-  let totalPaid = 0;
-  teacherStudents.forEach((s) => {
-    totalFees += Number(s.totalFee) || 0;
-    totalPaid += Number(s.paidAmount) || 0;
-  });
-
-  // Daily attendance & monthly worked shift hours
   const monthPrefix = String(refDate).slice(0, 7);
-  const dailyStudentCount = getTeacherDailyStudents(teacher.id, refDate);
+  const todayStr = todayISO();
+  const nowHHMM = new Date().toTimeString().slice(0, 5);
+
   const shiftMetricsBase = calcShiftMetrics(state.settings.shiftStart, state.settings.shiftEnd);
   const shiftDurationMinutes = shiftMetricsBase.shiftDuration;
 
@@ -1414,89 +1407,220 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
     (l) => l.teacherId === teacher.id && l.date === refDate
   );
 
+  // Exact students & lecture durations taken by this teacher on refDate
+  const dailyStuDetails = getTeacherDailyStudentDetails(teacher.id, refDate);
+  const maxLogStudentsToday = todayLogs.reduce((m, l) => Math.max(m, Number(l.studentsCount) || 0), 0);
+  const dailyStudentCount = dailyStuDetails.count > 0 ? dailyStuDetails.count : maxLogStudentsToday;
+  const maxLogLectureMinsToday = todayLogs.reduce((m, l) => Math.max(m, Number(l.totalLectureMinutes) || 0), 0);
+  const dailyLectureMinutes = dailyStuDetails.totalLectureMinutes > 0 ? dailyStuDetails.totalLectureMinutes : maxLogLectureMinsToday;
+
+  // Scan attendance across ALL classes so teachers who take students from shared classes are fully credited
+  let attendanceStudentVisitsMonth = 0;
+  const allTakenStudentIds = new Set();
+  const monthlyTakenDates = new Set();
+  const lectureMinutesByDateMonth = new Map();
+  const monthlyVisitFees = [];
+
+  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
+    const [dStr, cid] = key.split('::');
+    const inMonth = String(dStr || '').startsWith(monthPrefix);
+    Object.entries(rec || {}).forEach(([sid, st]) => {
+      if (st !== 'present') return;
+      if (!getEffectiveTakenByTeacherIds(dStr, cid, sid).includes(teacher.id)) return;
+      allTakenStudentIds.add(sid);
+      if (inMonth) {
+        attendanceStudentVisitsMonth += 1;
+        monthlyTakenDates.add(dStr);
+        const sObj = state.students.find((x) => x.id === sid);
+        monthlyVisitFees.push(Number(sObj?.totalFee) || 0);
+        const lecMins = getLectureDurationMinutes(dStr, cid, sid, teacher.id);
+        if (lecMins > 0) {
+          lectureMinutesByDateMonth.set(dStr, (lectureMinutesByDateMonth.get(dStr) || 0) + lecMins);
+        }
+      }
+    });
+  });
+
+  // Effective students = students in teacher's own classes UNION students taken by this teacher in any class
+  const effectiveStudents = state.students.filter(
+    (s) => classIds.has(s.classId) || allTakenStudentIds.has(s.id)
+  );
+
+  let totalFees = 0;
+  let totalPaid = 0;
+  effectiveStudents.forEach((s) => {
+    totalFees += Number(s.totalFee) || 0;
+    totalPaid += Number(s.paidAmount) || 0;
+  });
+
+  // Fallback average fee across effective students, then institute-wide students
+  const effPositiveFees = effectiveStudents.map((s) => Number(s.totalFee) || 0).filter((v) => v > 0);
+  const instPositiveFees = state.students.map((s) => Number(s.totalFee) || 0).filter((v) => v > 0);
+  const avgFee = effPositiveFees.length
+    ? effPositiveFees.reduce((a, b) => a + b, 0) / effPositiveFees.length
+    : instPositiveFees.length
+      ? instPositiveFees.reduce((a, b) => a + b, 0) / instPositiveFees.length
+      : 0;
+
+  // Shift worked minutes across month (including live elapsed minutes if currently checked in today!)
   let workedMinutesMonth = 0;
   let lateMinutesMonth = 0;
   let monthlyPresentStudentVisits = 0;
+  let liveShiftActive = false;
   const workedDaysSet = new Set();
+  const shiftMinutesByDateMonth = new Map();
 
   teacherLogsMonth.forEach((l) => {
     workedDaysSet.add(l.date);
     const m = calcShiftMetrics(l.checkIn, l.checkOut);
-    workedMinutesMonth += Number(l.workedMinutes ?? m.workedMinutes) || 0;
+    let mins = 0;
+    if (l.checkOut) {
+      mins = Number(l.workedMinutes ?? m.workedMinutes) || 0;
+    } else if (l.date === todayStr && l.checkIn) {
+      mins = calcWorkedMinutes(l.checkIn, nowHHMM);
+      liveShiftActive = true;
+    }
+    workedMinutesMonth += mins;
+    shiftMinutesByDateMonth.set(l.date, (shiftMinutesByDateMonth.get(l.date) || 0) + mins);
     lateMinutesMonth += Number(l.lateMinutes ?? m.lateMinutes) || 0;
     const sc = l.studentsCount !== undefined ? Number(l.studentsCount) : getTeacherDailyStudents(teacher.id, l.date);
     monthlyPresentStudentVisits += sc || 0;
+    if (Number(l.totalLectureMinutes) > 0 && !lectureMinutesByDateMonth.has(l.date)) {
+      lectureMinutesByDateMonth.set(l.date, Number(l.totalLectureMinutes));
+    }
   });
 
-  // Also count attendance days across ALL classes where THIS teacher took the student
-  let attendanceStudentVisitsMonth = 0;
-  const takenStudentIdsMonth = new Set();
-  Object.entries(state.attendance || {}).forEach(([key, rec]) => {
-    const [dStr, cid] = key.split('::');
-    if (!String(dStr || '').startsWith(monthPrefix)) return;
-    Object.entries(rec || {}).forEach(([sid, st]) => {
-      if (st === 'present' && getEffectiveTakenByTeacherIds(dStr, cid, sid).includes(teacher.id)) {
-        attendanceStudentVisitsMonth += 1;
-        takenStudentIdsMonth.add(sid);
+  let workedMinutesToday = shiftMinutesByDateMonth.get(refDate) || 0;
+  if (workedMinutesToday === 0 && todayLogs.length > 0 && !String(refDate).startsWith(monthPrefix)) {
+    todayLogs.forEach((l) => {
+      const m = calcShiftMetrics(l.checkIn, l.checkOut);
+      if (l.checkOut) workedMinutesToday += Number(l.workedMinutes ?? m.workedMinutes) || 0;
+      else if (l.date === todayStr && l.checkIn) {
+        workedMinutesToday += calcWorkedMinutes(l.checkIn, nowHHMM);
+        liveShiftActive = true;
       }
     });
-  });
-  const effectiveMonthlyVisits = Math.max(monthlyPresentStudentVisits, attendanceStudentVisitsMonth);
+  }
 
-  let workedMinutesToday = 0;
-  todayLogs.forEach((l) => {
-    const m = calcShiftMetrics(l.checkIn, l.checkOut);
-    workedMinutesToday += Number(l.workedMinutes ?? m.workedMinutes) || 0;
+  const effectiveMonthlyVisits = Math.max(monthlyPresentStudentVisits, attendanceStudentVisitsMonth);
+  const allMonthWorkDates = new Set([...workedDaysSet, ...monthlyTakenDates]);
+  const daysWorkedMonth = allMonthWorkDates.size;
+  const workedToday = todayLogs.length > 0 || dailyStudentCount > 0 || dailyLectureMinutes > 0;
+
+  let monthlyLectureMinutes = 0;
+  lectureMinutesByDateMonth.forEach((v) => {
+    monthlyLectureMinutes += v;
   });
+
+  // Effective hourly minutes: per day prefer shift minutes if checked in/out, otherwise fall back to recorded lecture durations
+  let effectiveHourlyMinutesMonth = 0;
+  allMonthWorkDates.forEach((d) => {
+    const sh = shiftMinutesByDateMonth.get(d) || 0;
+    const lc = lectureMinutesByDateMonth.get(d) || 0;
+    effectiveHourlyMinutesMonth += sh > 0 ? sh : lc;
+  });
+  const effectiveHourlyMinutesToday = workedMinutesToday > 0 ? workedMinutesToday : dailyLectureMinutes;
 
   const workedHoursMonth = +(workedMinutesMonth / 60).toFixed(2);
   const basisAmount = state.settings.salaryBasis === 'total' ? totalFees : totalPaid;
   const rate = Number(teacher.salaryValue) || 0;
+  const academicMonths = Math.max(1, Number(state.settings.academicMonths) || 10);
+  const mode = teacher.salaryMode || 'percent';
+
+  // Exact sum of tuition fees for students taken on refDate (fallback avgFee per student)
+  const dailyFeesSum =
+    dailyStuDetails.students.length > 0
+      ? dailyStuDetails.students.reduce((sum, s) => sum + (Number(s.totalFee) || avgFee), 0)
+      : dailyStudentCount * avgFee;
 
   let salary = 0;
   let dailyEstimatedPay = 0;
-  const avgFee = teacherStudents.length ? totalFees / teacherStudents.length : 0;
+  let dailyPayNote = '';
 
-  if (teacher.salaryMode === 'percent') {
-    salary = Math.round((basisAmount * rate) / 100);
-    dailyEstimatedPay = Math.round(((dailyStudentCount * avgFee) * rate) / 100 / Math.max(1, state.settings.academicMonths || 10));
-  } else if (teacher.salaryMode === 'per_student') {
-    salary = teacherStudents.length * rate;
-    dailyEstimatedPay = dailyStudentCount * rate;
-  } else if (teacher.salaryMode === 'hourly') {
-    salary = Math.round((workedMinutesMonth / 60) * rate);
-    dailyEstimatedPay = Math.round(((workedMinutesToday || shiftDurationMinutes) / 60) * rate);
-  } else if (teacher.salaryMode === 'daily_students_percent') {
-    // نسبة من حصة كل طالب حاضر باليوم (محسوبة من عدد الطلاب اليومي × متوسط قسط الدرس)
-    const perSessionFee = avgFee / 24;
-    salary = Math.round((effectiveMonthlyVisits * perSessionFee * rate) / 100);
-    dailyEstimatedPay = Math.round((dailyStudentCount * perSessionFee * rate) / 100);
+  if (mode === 'daily_fixed') {
+    salary = Math.round(daysWorkedMonth * rate);
+    dailyEstimatedPay = workedToday ? Math.round(rate) : 0;
+    dailyPayNote = workedToday
+      ? `يومية ثابتة (${formatMoney(rate)})`
+      : 'لم يُسجَّل حضور أو طلاب لهذا اليوم';
+  } else if (mode === 'per_daily_student') {
+    salary = Math.round(effectiveMonthlyVisits * rate);
+    dailyEstimatedPay = Math.round(dailyStudentCount * rate);
+    dailyPayNote = dailyStudentCount > 0
+      ? `${dailyStudentCount} طالب × ${formatMoney(rate)}`
+      : 'لا يوجد طلاب مسجّلون لهذا اليوم';
+  } else if (mode === 'lecture_hourly') {
+    salary = Math.round((monthlyLectureMinutes / 60) * rate);
+    dailyEstimatedPay = Math.round((dailyLectureMinutes / 60) * rate);
+    dailyPayNote = dailyLectureMinutes > 0
+      ? `${formatMinutesText(dailyLectureMinutes)} محاضرات × ${formatMoney(rate)}/ساعة`
+      : 'حدّد مدة المحاضرات للطلاب ليُحسب الراتب اليومي';
+  } else if (mode === 'hourly') {
+    salary = Math.round((effectiveHourlyMinutesMonth / 60) * rate);
+    dailyEstimatedPay = Math.round((effectiveHourlyMinutesToday / 60) * rate);
+    if (workedMinutesToday > 0) {
+      dailyPayNote = `${formatMinutesText(workedMinutesToday)} دوام${liveShiftActive && refDate === todayStr ? ' (حي الآن)' : ''} × ${formatMoney(rate)}/ساعة`;
+    } else if (dailyLectureMinutes > 0) {
+      dailyPayNote = `${formatMinutesText(dailyLectureMinutes)} محاضرات × ${formatMoney(rate)}/ساعة`;
+    } else if (todayLogs.length > 0) {
+      dailyPayNote = 'تم الدخول للتو — يُحسب تلقائياً مع مرور الدقائق';
+    } else {
+      dailyPayNote = 'لم يُسجَّل دخول باركود أو مدة محاضرة لهذا اليوم';
+    }
+  } else if (mode === 'per_student') {
+    salary = Math.round(Math.max(effectiveStudents.length, dailyStudentCount) * rate);
+    dailyEstimatedPay = Math.round(dailyStudentCount * rate);
+    dailyPayNote = dailyStudentCount > 0
+      ? `${dailyStudentCount} طالب اليوم × ${formatMoney(rate)}`
+      : 'لا يوجد طلاب مسجّلون لهذا اليوم';
+  } else if (mode === 'daily_students_percent') {
+    const monthlyFeesSum =
+      monthlyVisitFees.reduce((acc, f) => acc + (f || avgFee), 0) +
+      Math.max(0, effectiveMonthlyVisits - monthlyVisitFees.length) * avgFee;
+    salary = Math.round(((monthlyFeesSum / 24) * rate) / 100);
+    dailyEstimatedPay = Math.round(((dailyFeesSum / 24) * rate) / 100);
+    dailyPayNote = dailyStudentCount > 0
+      ? (dailyFeesSum > 0 ? `نسبة ${rate}% من حصة ${dailyStudentCount} طالب اليوم` : 'أقساط الطلاب = 0 (أضف قسط الطالب)')
+      : 'لا يوجد طلاب مسجّلون لهذا اليوم';
   } else {
+    // 'percent' (default)
     salary = Math.round((basisAmount * rate) / 100);
-    dailyEstimatedPay = 0;
+    const sessionsPerYear = academicMonths * 12;
+    if (dailyStudentCount > 0 && dailyFeesSum > 0) {
+      dailyEstimatedPay = Math.round(((dailyFeesSum / sessionsPerYear) * rate) / 100);
+      dailyPayNote = `نسبة ${rate}% من حصة محاضرة ${dailyStudentCount} طالب اليوم`;
+    } else if (todayLogs.length > 0 && salary > 0) {
+      dailyEstimatedPay = Math.round(salary / Math.max(1, academicMonths * 20));
+      dailyPayNote = `حصة يوم دوام من إجمالي النسبة (${rate}%)`;
+    } else {
+      dailyEstimatedPay = 0;
+      dailyPayNote = dailyStudentCount > 0 ? 'أقساط الطلاب = 0 (أضف قسط الطالب)' : 'لا يوجد طلاب أو دوام مسجّل لهذا اليوم';
+    }
   }
 
-  // Factor shift completion hint for display
   const paidOut = (state.teacherPayouts || [])
     .filter((p) => p.teacherId === teacher.id)
     .reduce((acc, p) => acc + (Number(p.amount) || 0), 0);
-  const dailyLectureMinutes = getTeacherDailyStudentDetails(teacher.id, refDate).totalLectureMinutes;
-  const monthlyLectureMinutes = getTeacherMonthlyLectureMinutes(teacher.id, refDate);
 
   return {
     classCount: teacherClasses.length,
-    studentCount: teacherStudents.length,
+    studentCount: effectiveStudents.length,
     dailyStudentCount,
     dailyLectureMinutes,
     monthlyLectureMinutes,
     monthlyPresentStudentVisits: effectiveMonthlyVisits,
     workedMinutesToday,
     workedMinutesMonth,
+    effectiveHourlyMinutesToday,
+    effectiveHourlyMinutesMonth,
     workedHoursMonth,
-    daysWorkedMonth: workedDaysSet.size,
+    daysWorkedMonth,
+    workedToday,
+    liveShiftActive,
     lateMinutesMonth,
     shiftDurationMinutes,
     dailyEstimatedPay,
+    dailyPayNote,
     totalFees,
     totalPaid,
     remaining: Math.max(0, totalFees - totalPaid),
@@ -1507,7 +1631,7 @@ function calculateTeacherStats(teacher, refDate = todayISO()) {
   };
 }
 
-function getAllFinanceSummary() {
+function getAllFinanceSummary(refDate = todayISO()) {
   let totalExpected = 0;
   let totalCollected = 0;
   state.students.forEach((s) => {
@@ -1516,10 +1640,12 @@ function getAllFinanceSummary() {
   });
   let totalSalaries = 0;
   let totalSalariesPaidOut = 0;
+  let totalDailySalaries = 0;
   state.teachers.forEach((t) => {
-    const st = calculateTeacherStats(t);
+    const st = calculateTeacherStats(t, refDate);
     totalSalaries += st.salary;
     totalSalariesPaidOut += st.paidOut;
+    totalDailySalaries += st.dailyEstimatedPay;
   });
   const manualCollected = (state.manualPayments || []).reduce((acc, m) => acc + (Number(m.amount) || 0), 0);
   totalCollected += manualCollected;
@@ -1531,6 +1657,7 @@ function getAllFinanceSummary() {
     totalRemaining: Math.max(0, totalExpected - totalCollected),
     totalSalaries,
     totalSalariesPaidOut,
+    totalDailySalaries,
     totalExpenses,
     netInstitute: totalCollected - totalSalaries - totalExpenses
   };
@@ -2937,9 +3064,24 @@ function sendTeacherDailyWhatsApp(logId) {
     ? `\n- الطلاب ومدد المحاضرات:\n${items.map((it, i) => `  ${i + 1}. ${it.name}${Number(it.minutes) > 0 ? ` (${formatMinutesText(it.minutes)})` : ''}`).join('\n')}${totalLecMins > 0 ? `\n- إجمالي مدة محاضرات الطلاب: ${formatMinutesText(totalLecMins)}` : ''}`
     : `\n- أسماء الطلاب: لم تُسجَّل بعد`;
   const st = calculateTeacherStats(t, log.date);
-  const dailyPay = log.dailyEarning !== undefined ? log.dailyEarning : st.dailyEstimatedPay;
+  const dailyPay = st.dailyEstimatedPay > 0 ? st.dailyEstimatedPay : (Number(log.dailyEarning) || 0);
+  const payNote = st.dailyPayNote ? ` (${st.dailyPayNote})` : '';
   const lateNote = m.lateMinutes > 0 ? `\n- التأخير عن بدء الدوام: ${formatMinutesText(m.lateMinutes)}` : '';
-  const msg = `تقرير دوام يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${log.date}\n- وقت الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}\n- وقت الدخول: ${formatTime12h(log.checkIn)}\n- وقت الخروج: ${formatTime12h(log.checkOut)}\n- مدة التواجد: ${calcDurationText(log.checkIn, log.checkOut)}${lateNote}\n- عدد الطلاب المأخوذين يومياً: ${studentsCount} طالب${namesBlock}\n- التقدير اليومي من الراتب: ${formatMoney(dailyPay)}\nشكراً لجهودكم!`;
+  const msg = `تقرير دوام يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${log.date}\n- وقت الدوام الرسمي: ${formatTime12h(state.settings.shiftStart)} إلى ${formatTime12h(state.settings.shiftEnd)}\n- وقت الدخول: ${formatTime12h(log.checkIn)}\n- وقت الخروج: ${formatTime12h(log.checkOut)}\n- مدة التواجد: ${calcDurationText(log.checkIn, log.checkOut)}${lateNote}\n- عدد الطلاب المأخوذين يومياً: ${studentsCount} طالب${namesBlock}\n- الراتب اليومي: ${formatMoney(dailyPay)}${payNote}\nشكراً لجهودكم!`;
+  openWhatsApp(t.phone, msg);
+}
+
+function sendTeacherDailyDirectWhatsApp(teacherId, dateStr = todayISO()) {
+  const t = state.teachers.find((x) => x.id === teacherId);
+  if (!t) return;
+  const stuInfo = getTeacherDailyStudentDetails(t.id, dateStr);
+  const st = calculateTeacherStats(t, dateStr);
+  const items = stuInfo.items || [];
+  const namesBlock = items.length > 0
+    ? `\n- الطلاب ومدد المحاضرات:\n${items.map((it, i) => `  ${i + 1}. ${it.name}${Number(it.minutes) > 0 ? ` (${formatMinutesText(it.minutes)})` : ''}`).join('\n')}${stuInfo.totalLectureMinutes > 0 ? `\n- إجمالي مدة المحاضرات: ${formatMinutesText(stuInfo.totalLectureMinutes)}` : ''}`
+    : '';
+  const payNote = st.dailyPayNote ? ` (${st.dailyPayNote})` : '';
+  const msg = `تقرير يومي - ${state.settings.instituteName}\nالأستاذ: ${t.name} (${t.subject})\nالتاريخ: ${dateStr}\n- عدد الطلاب المأخوذين اليوم: ${st.dailyStudentCount} طالب${namesBlock}\n- الراتب اليومي: ${formatMoney(st.dailyEstimatedPay)}${payNote}\nشكراً لجهودكم!`;
   openWhatsApp(t.phone, msg);
 }
 
@@ -3012,6 +3154,137 @@ function renderWallQrSyncStatusBanner() {
 function renderStaffAttendanceLog() {
   const container = document.getElementById('staff-sub-content');
   const logs = state.staffLogs.filter((l) => l.date === selectedStaffLogDate);
+  const loggedTeacherIds = new Set(logs.map((l) => l.teacherId));
+
+  // Also detect teachers who taught students on selectedStaffLogDate even without scanning barcode
+  const activeNoLogTeachers = state.teachers
+    .filter((t) => !loggedTeacherIds.has(t.id))
+    .map((t) => ({ teacher: t, stuInfo: getTeacherDailyStudentDetails(t.id, selectedStaffLogDate), st: calculateTeacherStats(t, selectedStaffLogDate) }))
+    .filter((x) => x.stuInfo.count > 0 || x.stuInfo.totalLectureMinutes > 0);
+
+  // Total daily payroll across all active teachers on selectedStaffLogDate
+  const seenPayrollIds = new Set();
+  let totalDayPay = 0;
+  logs.forEach((log) => {
+    if (seenPayrollIds.has(log.teacherId)) return;
+    seenPayrollIds.add(log.teacherId);
+    const t = state.teachers.find((x) => x.id === log.teacherId);
+    if (t) totalDayPay += calculateTeacherStats(t, log.date).dailyEstimatedPay;
+  });
+  activeNoLogTeachers.forEach((x) => {
+    if (seenPayrollIds.has(x.teacher.id)) return;
+    seenPayrollIds.add(x.teacher.id);
+    totalDayPay += x.st.dailyEstimatedPay;
+  });
+
+  const activeCount = seenPayrollIds.size;
+  const dailySummaryStrip = activeCount > 0
+    ? `
+      <div class="daily-pay-strip">
+        <div>
+          <div class="daily-pay-strip-label">إجمالي الرواتب اليومية (${selectedStaffLogDate})</div>
+          <div class="daily-pay-strip-sub">الكادر العامل بهذا اليوم: ${activeCount} أستاذ</div>
+        </div>
+        <div class="daily-pay-strip-val">${formatMoney(totalDayPay)}</div>
+      </div>
+    `
+    : '';
+
+  const logsHtml = logs
+    .map((log) => {
+      const t = state.teachers.find((x) => x.id === log.teacherId);
+      const isIn = !log.checkOut;
+      const m = calcShiftMetrics(log.checkIn, log.checkOut);
+      const dur = calcDurationText(log.checkIn, log.checkOut);
+      const stuInfo = t ? getEffectiveTeacherDailyStudents(t.id, log.date, log) : { count: log.studentsCount || 0, names: log.studentsNames || [], items: log.studentsDurations || [], totalLectureMinutes: log.totalLectureMinutes || 0 };
+      const sc = stuInfo.count;
+      const st = t ? calculateTeacherStats(t, log.date) : null;
+      const dailyPay = st ? st.dailyEstimatedPay : (Number(log.dailyEarning) || 0);
+      return `
+        <div class="item-card">
+          <div class="item-top">
+            <div style="display:flex; align-items:center; gap:10px;">
+              ${getAvatarHtml(t?.photo, t?.name)}
+              <div>
+                <h3 class="item-title">${escapeHTML(t?.name || 'أستاذ')}</h3>
+                <div class="item-meta">${escapeHTML(t?.subject || '')} • ${t ? escapeHTML(getSalaryModeLabel(t)) : ''}</div>
+              </div>
+            </div>
+            <span class="badge ${isIn ? 'badge-success' : 'badge-muted'}">${isIn ? 'متواجد الآن' : 'انصرف'}</span>
+          </div>
+          <div class="item-stats">
+            <div>
+              <div class="mini-stat-label">الدخول</div>
+              <div class="mini-stat-val" style="color:var(--success)">${formatTime12h(log.checkIn)}</div>
+            </div>
+            <div>
+              <div class="mini-stat-label">الخروج</div>
+              <div class="mini-stat-val" style="color:var(--danger)">${formatTime12h(log.checkOut)}</div>
+            </div>
+            <div>
+              <div class="mini-stat-label">المدة / الطلاب</div>
+              <div class="mini-stat-val">${dur} • ${sc} طالب</div>
+            </div>
+          </div>
+          <div class="daily-pay-card-box">
+            <div>
+              <div class="daily-pay-label">💰 الراتب اليومي</div>
+              <div class="daily-pay-note">${escapeHTML(st?.dailyPayNote || '')}</div>
+            </div>
+            <div style="display:flex; align-items:center; gap:6px;">
+              <strong class="daily-pay-amount">${formatMoney(dailyPay)}</strong>
+              ${t ? `<button type="button" class="taken-by-mini-btn" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>` : ''}
+            </div>
+          </div>
+          ${m.lateMinutes > 0 ? `<div class="item-meta" style="color:var(--danger); font-weight:700; margin-bottom:6px;">⏱ متأخر عن ${formatTime12h(state.settings.shiftStart)} بـ ${formatMinutesText(m.lateMinutes)}</div>` : ''}
+          ${t ? renderDailyStudentsBoxHtml(t.id, log.date, stuInfo, log.id) : ''}
+          <div class="item-actions">
+            ${isIn && t ? `<button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل خروج الآن</button>` : ''}
+            <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">ملخص واتساب للمدرس</button>
+          </div>
+        </div>
+      `;
+    })
+    .join('');
+
+  const noLogCardsHtml = activeNoLogTeachers.length
+    ? `
+      <div class="section-header" style="margin-top:12px;">
+        <h3 class="section-title" style="font-size:0.86rem;">مدرسون أخذوا طلاباً بدون تسجيل باركود (${activeNoLogTeachers.length})</h3>
+      </div>
+      ${activeNoLogTeachers
+        .map(({ teacher: t, stuInfo, st }) => `
+          <div class="item-card">
+            <div class="item-top">
+              <div style="display:flex; align-items:center; gap:10px;">
+                ${getAvatarHtml(t.photo, t.name)}
+                <div>
+                  <h3 class="item-title">${escapeHTML(t.name)}</h3>
+                  <div class="item-meta">${escapeHTML(t.subject)} • ${escapeHTML(getSalaryModeLabel(t))}</div>
+                </div>
+              </div>
+              <span class="badge badge-warning">بدون باركود</span>
+            </div>
+            <div class="daily-pay-card-box">
+              <div>
+                <div class="daily-pay-label">💰 الراتب اليومي</div>
+                <div class="daily-pay-note">${escapeHTML(st.dailyPayNote || '')}</div>
+              </div>
+              <div style="display:flex; align-items:center; gap:6px;">
+                <strong class="daily-pay-amount">${formatMoney(st.dailyEstimatedPay)}</strong>
+                <button type="button" class="taken-by-mini-btn" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>
+              </div>
+            </div>
+            ${renderDailyStudentsBoxHtml(t.id, selectedStaffLogDate, stuInfo)}
+            <div class="item-actions">
+              <button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل دخول باركود</button>
+              <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyDirectWhatsApp('${t.id}', '${selectedStaffLogDate}')">ملخص واتساب</button>
+            </div>
+          </div>
+        `)
+        .join('')}
+    `
+    : '';
 
   container.innerHTML = `
     ${renderWallQrSyncStatusBanner()}
@@ -3019,75 +3292,50 @@ function renderStaffAttendanceLog() {
       <h2 class="section-title">سجل دوام الكادر</h2>
       <input type="date" class="input" style="max-width:155px" value="${selectedStaffLogDate}" onchange="selectedStaffLogDate=this.value; renderStaffAttendanceLog()" />
     </div>
+    ${dailySummaryStrip}
     ${
-      logs.length === 0
-        ? `<div class="empty-state">لا يوجد سجل دوام بتاريخ ${selectedStaffLogDate}.</div>`
-        : logs
-            .map((log) => {
-              const t = state.teachers.find((x) => x.id === log.teacherId);
-              const isIn = !log.checkOut;
-              const m = calcShiftMetrics(log.checkIn, log.checkOut);
-              const dur = calcDurationText(log.checkIn, log.checkOut);
-              const stuInfo = t ? getEffectiveTeacherDailyStudents(t.id, log.date, log) : { count: log.studentsCount || 0, names: log.studentsNames || [], items: log.studentsDurations || [], totalLectureMinutes: log.totalLectureMinutes || 0 };
-              const sc = stuInfo.count;
-              return `
-                <div class="item-card">
-                  <div class="item-top">
-                    <div style="display:flex; align-items:center; gap:10px;">
-                      ${getAvatarHtml(t?.photo, t?.name)}
-                      <div>
-                        <h3 class="item-title">${escapeHTML(t?.name || 'أستاذ')}</h3>
-                        <div class="item-meta">${escapeHTML(t?.subject || '')} • كود: ${escapeHTML(t?.barcode || '')}</div>
-                      </div>
-                    </div>
-                    <span class="badge ${isIn ? 'badge-success' : 'badge-muted'}">${isIn ? 'متواجد الآن' : 'انصرف'}</span>
-                  </div>
-                  <div class="item-stats">
-                    <div>
-                      <div class="mini-stat-label">الدخول</div>
-                      <div class="mini-stat-val" style="color:var(--success)">${formatTime12h(log.checkIn)}</div>
-                    </div>
-                    <div>
-                      <div class="mini-stat-label">الخروج</div>
-                      <div class="mini-stat-val" style="color:var(--danger)">${formatTime12h(log.checkOut)}</div>
-                    </div>
-                    <div>
-                      <div class="mini-stat-label">المدة / الطلاب</div>
-                      <div class="mini-stat-val">${dur} • ${sc} طالب</div>
-                    </div>
-                  </div>
-                  ${m.lateMinutes > 0 ? `<div class="item-meta" style="color:var(--danger); font-weight:700; margin-bottom:6px;">⏱ متأخر عن ${formatTime12h(state.settings.shiftStart)} بـ ${formatMinutesText(m.lateMinutes)}</div>` : ''}
-                  ${t ? renderDailyStudentsBoxHtml(t.id, log.date, stuInfo, log.id) : ''}
-                  <div class="item-actions">
-                    ${isIn && t ? `<button class="btn btn-sm btn-amber" onclick="processTeacherBarcode('${t.barcode}')">تسجيل خروج الآن</button>` : ''}
-                    <button class="btn btn-sm btn-whatsapp" onclick="sendTeacherDailyWhatsApp('${log.id}')">ملخص واتساب للمدرس</button>
-                  </div>
-                </div>
-              `;
-            })
-            .join('')
+      logs.length === 0 && activeNoLogTeachers.length === 0
+        ? `<div class="empty-state">لا يوجد سجل دوام أو طلاب مسجّلون بتاريخ ${selectedStaffLogDate}.</div>`
+        : `${logsHtml}${noLogCardsHtml}`
     }
   `;
 }
 
 function getSalaryModeLabel(t) {
-  if (t.salaryMode === 'per_student') return `${formatMoney(t.salaryValue)} لكل طالب`;
+  if (t.salaryMode === 'daily_fixed') return `يومية ثابتة ${formatMoney(t.salaryValue)} / يوم`;
+  if (t.salaryMode === 'per_daily_student') return `${formatMoney(t.salaryValue)} لكل طالب يومياً`;
+  if (t.salaryMode === 'lecture_hourly') return `${formatMoney(t.salaryValue)} لكل ساعة محاضرة`;
   if (t.salaryMode === 'hourly') return `${formatMoney(t.salaryValue)} لكل ساعة دوام`;
+  if (t.salaryMode === 'per_student') return `${formatMoney(t.salaryValue)} لكل طالب`;
   if (t.salaryMode === 'daily_students_percent') return `نسبة ${t.salaryValue}% من حضور الطلاب اليومي`;
   return `نسبة ${t.salaryValue}% من أقساط طلابه`;
 }
 
+function getSalaryModeHint(mode) {
+  if (mode === 'daily_fixed') return 'يُحسب المبلغ تلقائياً كراتب يومي ثابت لكل يوم يداوم فيه المدرس (باركود أو أخذ طلاب)، والمجموع الشهري = عدد أيام الدوام × اليومية.';
+  if (mode === 'per_daily_student') return 'الراتب اليومي = عدد الطلاب الذين أخذهم المدرس باليوم × المبلغ، والمجموع الشهري = مجموع حصص الطلاب طوال الشهر × المبلغ.';
+  if (mode === 'lecture_hourly') return 'الراتب اليومي = مجموع ساعات المحاضرات المسجّلة لطلابه باليوم × أجر الساعة، والشهري = مجموع ساعات محاضرات الشهر × أجر الساعة.';
+  if (mode === 'hourly') return 'الراتب اليومي = ساعات الدوام المسجّلة بالباركود (أو ساعات المحاضرات إذا لم يسجّل باركود) × أجر الساعة.';
+  if (mode === 'daily_students_percent') return 'يُحسب من نسبة % من حصة كل طالب يأخذه المدرس يومياً استناداً إلى قسط الطالب (حتى لو من صفوف أخرى).';
+  if (mode === 'per_student') return 'الراتب اليومي = عدد طلاب اليوم × المبلغ، والإجمالي = مجموع طلابه (من صفوفه والطلاب الذين يأخذهم) × المبلغ.';
+  return 'الإجمالي = نسبة % من أقساط طلابه (صفوفه + الطلاب الذين يأخذهم)، والراتب اليومي = حصة محاضرة كل طالب حاضر معه اليوم.';
+}
+
 function renderStaffSalaries() {
   const container = document.getElementById('staff-sub-content');
-  const fin = getAllFinanceSummary();
+  const fin = getAllFinanceSummary(selectedSalaryDate);
 
   container.innerHTML = `
     <div class="card-hero" style="padding:14px 16px;">
       <div class="hero-label">إجمالي رواتب الكادر المستحقة • الدوام ${formatTime12h(state.settings.shiftStart)}-${formatTime12h(state.settings.shiftEnd)}</div>
       <div class="hero-value" style="margin-bottom:6px">${formatMoney(fin.totalSalaries)}</div>
-      <div class="hero-row">
+      <div class="hero-row" style="grid-template-columns:repeat(3, 1fr);">
         <div>
-          <div class="hero-mini-label">المدفوع / السلف المسلمة</div>
+          <div class="hero-mini-label">رواتب اليوم (${selectedSalaryDate.slice(5)})</div>
+          <div class="hero-mini-val" style="color:#fde68a;">${formatMoney(fin.totalDailySalaries)}</div>
+        </div>
+        <div>
+          <div class="hero-mini-label">المدفوع / السلف</div>
           <div class="hero-mini-val">${formatMoney(fin.totalSalariesPaidOut)}</div>
         </div>
         <div>
@@ -3099,11 +3347,13 @@ function renderStaffSalaries() {
 
     <div class="section-header">
       <h2 class="section-title">تفصيل راتب وساعات كل أستاذ</h2>
+      <input type="date" class="input" style="max-width:155px" value="${selectedSalaryDate}" onchange="selectedSalaryDate=this.value; renderStaffSalaries()" />
     </div>
     ${state.teachers
       .map((t) => {
-        const st = calculateTeacherStats(t);
+        const st = calculateTeacherStats(t, selectedSalaryDate);
         const ruleText = getSalaryModeLabel(t);
+        const monthHoursMins = t.salaryMode === 'lecture_hourly' ? st.monthlyLectureMinutes : st.effectiveHourlyMinutesMonth;
         return `
           <div class="item-card">
             <div class="item-top">
@@ -3116,6 +3366,13 @@ function renderStaffSalaries() {
               </div>
               <span class="badge badge-teal">${formatMoney(st.salary)}</span>
             </div>
+            <div class="daily-pay-card-box">
+              <div>
+                <div class="daily-pay-label">💰 الراتب اليومي (${selectedSalaryDate})</div>
+                <div class="daily-pay-note">${escapeHTML(st.dailyPayNote || '')}</div>
+              </div>
+              <strong class="daily-pay-amount">${formatMoney(st.dailyEstimatedPay)}</strong>
+            </div>
             <div class="item-stats">
               <div>
                 <div class="mini-stat-label">طلاب اليوم / الكل</div>
@@ -3123,7 +3380,7 @@ function renderStaffSalaries() {
               </div>
               <div>
                 <div class="mini-stat-label">ساعات الشهر</div>
-                <div class="mini-stat-val">${formatMinutesText(st.workedMinutesMonth)}</div>
+                <div class="mini-stat-val">${formatMinutesText(monthHoursMins)}</div>
               </div>
               <div>
                 <div class="mini-stat-label">المتبقي له</div>
@@ -3131,9 +3388,9 @@ function renderStaffSalaries() {
               </div>
             </div>
             <div class="item-meta" style="margin-bottom:6px;">
-              حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong>${st.monthlyLectureMinutes > 0 ? ` • محاضرات الشهر: <strong>${formatMinutesText(st.monthlyLectureMinutes)}</strong>` : ''} • أيام الدوام: <strong>${st.daysWorkedMonth}</strong> • تقدير اليوم: <strong>${formatMoney(st.dailyEstimatedPay)}</strong>
+              حضور طلابه بالشهر: <strong>${st.monthlyPresentStudentVisits}</strong>${st.monthlyLectureMinutes > 0 ? ` • محاضرات الشهر: <strong>${formatMinutesText(st.monthlyLectureMinutes)}</strong>` : ''} • أيام الدوام: <strong>${st.daysWorkedMonth}</strong>
             </div>
-            ${renderDailyStudentsBoxHtml(t.id, todayISO(), getTeacherDailyStudentDetails(t.id, todayISO()))}
+            ${renderDailyStudentsBoxHtml(t.id, selectedSalaryDate, getTeacherDailyStudentDetails(t.id, selectedSalaryDate))}
             <div class="item-actions">
               <button class="btn btn-sm btn-primary" onclick="openTeacherPayoutModal('${t.id}')">تسليم راتب / وصل صرف</button>
               <button class="btn btn-sm btn-secondary" onclick="openTeacherModal('${t.id}')">تعديل النظام</button>
@@ -3365,17 +3622,23 @@ function openTeacherModal(teacherId = null) {
       <div class="form-row">
         <div class="form-group">
           <label class="form-label">طريقة حساب الراتب</label>
-          <select name="salaryMode" class="select">
-            <option value="percent" ${(!t?.salaryMode || t?.salaryMode === 'percent') ? 'selected' : ''}>نسبة % من الأقساط</option>
-            <option value="per_student" ${t?.salaryMode === 'per_student' ? 'selected' : ''}>مبلغ ثابت لكل طالب</option>
+          <select name="salaryMode" class="select" onchange="const h=document.getElementById('salary-mode-hint'); if(h) h.textContent=getSalaryModeHint(this.value);">
+            <option value="daily_fixed" ${t?.salaryMode === 'daily_fixed' ? 'selected' : ''}>أجر يومي ثابت / يومية (د.ع/يوم)</option>
+            <option value="per_daily_student" ${t?.salaryMode === 'per_daily_student' ? 'selected' : ''}>مبلغ ثابت لكل طالب باليوم / المحاضرة (د.ع/طالب)</option>
+            <option value="lecture_hourly" ${t?.salaryMode === 'lecture_hourly' ? 'selected' : ''}>حسب ساعات محاضرات الطلاب (د.ع/ساعة)</option>
             <option value="hourly" ${t?.salaryMode === 'hourly' ? 'selected' : ''}>حسب ساعات الدوام اليومية (د.ع/ساعة)</option>
             <option value="daily_students_percent" ${t?.salaryMode === 'daily_students_percent' ? 'selected' : ''}>نسبة % من عدد الطلاب اليومي</option>
+            <option value="percent" ${(!t?.salaryMode || t?.salaryMode === 'percent') ? 'selected' : ''}>نسبة % من الأقساط</option>
+            <option value="per_student" ${t?.salaryMode === 'per_student' ? 'selected' : ''}>مبلغ ثابت لكل طالب (إجمالي)</option>
           </select>
         </div>
         <div class="form-group">
           <label class="form-label">النسبة (%) أو المبلغ (د.ع)</label>
           <input required type="number" min="0" name="salaryValue" class="input" value="${t?.salaryValue ?? 50}" />
         </div>
+      </div>
+      <div id="salary-mode-hint" class="item-meta" style="background:var(--surface-muted); border:1px solid var(--border); border-radius:10px; padding:7px 10px; margin:-4px 0 10px; line-height:1.55;">
+        ${escapeHTML(getSalaryModeHint(t?.salaryMode || 'percent'))}
       </div>
       <div class="form-group">
         <label class="form-label">كود الباركود الخاص بالأستاذ</label>

@@ -1574,6 +1574,69 @@ html, body {
   border: 1px solid #fcd34d;
 }
 
+/* Daily Salary Summary & Card Box */
+.daily-pay-strip {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 10px;
+  padding: 10px 13px;
+  margin-bottom: 10px;
+  border-radius: 14px;
+  background: linear-gradient(135deg, #0f766e 0%, #0d9488 100%);
+  color: #ffffff;
+  box-shadow: var(--shadow-sm);
+}
+
+.daily-pay-strip-label {
+  font-size: 0.79rem;
+  font-weight: 800;
+}
+
+.daily-pay-strip-sub {
+  font-size: 0.7rem;
+  opacity: 0.9;
+}
+
+.daily-pay-strip-val {
+  font-size: 1.02rem;
+  font-weight: 800;
+  color: #fde68a;
+  white-space: nowrap;
+}
+
+.daily-pay-card-box {
+  display: flex;
+  align-items: center;
+  justify-content: space-between;
+  gap: 8px;
+  padding: 8px 10px;
+  margin: 6px 0 8px;
+  border-radius: 10px;
+  background: #fffbeb;
+  border: 1px solid #fcd34d;
+  flex-wrap: wrap;
+}
+
+.daily-pay-label {
+  font-size: 0.76rem;
+  font-weight: 800;
+  color: #92400e;
+}
+
+.daily-pay-note {
+  font-size: 0.69rem;
+  color: #78350f;
+  margin-top: 1px;
+}
+
+.daily-pay-amount {
+  font-size: 0.96rem;
+  font-weight: 800;
+  color: var(--primary-text);
+  white-space: nowrap;
+}
+
 
 /* Responsive QR SVG sizing for wall poster & cards */
 .qr-box svg {
